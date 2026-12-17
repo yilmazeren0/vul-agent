@@ -1,0 +1,26 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Java / Maven
+target/
+*.class
+*.jar
+!benchmarks/**/fixtures/*.jar
+.mvn/timing.properties
+
+# Local runtime state & caches
+.superpowers/
+.worktrees/
+*.sqlite
+*.db
+.vul-agent/
+benchmarks/oss_repos/
+benchmarks/reports/*.tmp
+.env
+.DS_Store
