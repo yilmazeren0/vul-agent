@@ -234,7 +234,10 @@ class RemediationPipeline:
                 before_enforcer = self.delta_compat.run_enforcer(wt, env=env)
 
             apply_res = self.openrewrite.apply_plan(
-                plan, wt, prefer_maven_plugin=self.config.verification.prefer_openrewrite_plugin
+                plan,
+                wt,
+                prefer_maven_plugin=self.config.verification.prefer_openrewrite_plugin and not self.skip_maven_build,
+                env=env,
             )
             diff_text = self.git_adapter.diff_worktree(wt)
             verification.diff_text = diff_text

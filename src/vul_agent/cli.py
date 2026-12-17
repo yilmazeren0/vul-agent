@@ -26,7 +26,7 @@ app = typer.Typer(name="vul-agent", help="Enterprise Hybrid SCA + SAST Vulnerabi
 console = Console()
 
 
-def _build_llm(cfg: VulAgentConfig):
+def _build_llm(cfg: VulAgentConfig, simulate_adversarial_cheat: bool = False):
     if cfg.llm.mode == "openai_compatible":
         adapter = OpenAICompatibleLLMAdapter(cfg.llm, cfg.network)
         if cfg.llm.record_file:
@@ -36,7 +36,7 @@ def _build_llm(cfg: VulAgentConfig):
         if not cfg.llm.replay_file:
             raise typer.BadParameter("llm.replay_file must be set in record_replay mode")
         return RecordReplayLLMAdapter(Path(cfg.llm.replay_file), delegate=None, mode="replay")
-    return RuleMockLLMAdapter()
+    return RuleMockLLMAdapter(simulate_adversarial_cheat=simulate_adversarial_cheat)
 
 
 @app.command()
@@ -158,6 +158,10 @@ def eval_cmd(
     from vul_agent.benchmarks.eval_harness import EvalHarness
 
     cfg = load_config(config_path)
-    harness = EvalHarness(base_config=cfg, llm_factory=lambda _profile: _build_llm(cfg), skip_maven_build=skip_maven)
+    harness = EvalHarness(
+        base_config=cfg,
+        llm_factory=lambda cheat: _build_llm(cfg, simulate_adversarial_cheat=cheat),
+        skip_maven_build=skip_maven,
+    )
     report = harness.run_default_ablation_matrix(ground_truth_path=ground_truth, report_path=report_path)
     console.print(f"Eval report written to {report_path} ({len(report.profiles)} ablation profiles).")

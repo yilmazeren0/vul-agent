@@ -75,13 +75,17 @@ class ReadOnlyCodeToolkit:
         if not _IDENT_RE.match(simple_cls) or not _IDENT_RE.match(simple_method):
             return "ERROR: Invalid Java identifier."
 
-        for java_file in self._iter_java_files():
-            if java_file.stem == simple_cls:
-                _, methods, _, _ = parse_java_file(java_file)
-                for m in methods:
-                    if m.name == simple_method:
-                        rel = java_file.relative_to(self.repo_path).as_posix()
-                        return f"// {rel}:{m.start_line}-{m.end_line}\n{m.code}"
+        files = self._iter_java_files()
+        # Exact class name match first, then case-insensitive fallback (handles camelCase field names)
+        ordered = [f for f in files if f.stem == simple_cls] + [
+            f for f in files if f.stem != simple_cls and f.stem.lower() == simple_cls.lower()
+        ]
+        for java_file in ordered:
+            _, methods, _, _ = parse_java_file(java_file)
+            for m in methods:
+                if m.name == simple_method:
+                    rel = java_file.relative_to(self.repo_path).as_posix()
+                    return f"// {rel}:{m.start_line}-{m.end_line}\n{m.code}"
         return f"Symbol not found: {simple_cls}.{simple_method}"
 
     def get_type_fields(self, type_name: str) -> str:
@@ -100,8 +104,13 @@ class ReadOnlyCodeToolkit:
         return f"Type not found: {simple_type}"
 
     def _iter_java_files(self) -> list[Path]:
-        return [
-            p
-            for p in self.repo_path.rglob("*.java")
-            if "/target/" not in p.as_posix() and "/.worktrees/" not in p.as_posix()
-        ]
+        results: list[Path] = []
+        for p in self.repo_path.rglob("*.java"):
+            try:
+                rel_parts = p.relative_to(self.repo_path).parts
+            except ValueError:
+                continue
+            if "target" in rel_parts or ".worktrees" in rel_parts:
+                continue
+            results.append(p)
+        return results

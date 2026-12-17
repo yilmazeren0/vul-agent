@@ -136,6 +136,9 @@ class OrgSecurityCatalog(BaseModel):
 
     def is_import_allowed(self, import_fqn: str, project_base_packages: list[str]) -> bool:
         clean = import_fqn.removeprefix("static ").strip()
+        # Standard JDK / Jakarta / Javax imports are always safe even when Org Catalog is disabled
+        if clean.startswith(("java.", "javax.", "jakarta.")):
+            return True
         for pkg in project_base_packages:
             if clean.startswith(pkg):
                 return True

@@ -75,11 +75,24 @@ class SemgrepMicroScanner:
         if not java_rels:
             return DeltaReport(tool="semgrep")
 
-        before_results = self.scan_files([base_dir / p for p in java_rels], rules_path)
-        after_results = self.scan_files([patched_dir / p for p in java_rels], rules_path)
+        base_resolved = base_dir.resolve()
+        patched_resolved = patched_dir.resolve()
+        base_files = [base_resolved / p for p in java_rels if (base_resolved / p).exists()]
+        patched_files = [patched_resolved / p for p in java_rels if (patched_resolved / p).exists()]
 
-        before_keys = self._finding_keys(before_results, base_dir)
-        after_keys = self._finding_keys(after_results, patched_dir)
+        # Scan base & patched in ONE semgrep invocation to avoid double startup latency
+        combined_results = self.scan_files([*base_files, *patched_files], rules_path)
+        before_results: list[dict] = []
+        after_results: list[dict] = []
+        for r in combined_results:
+            rp = Path(str(r.get("path", ""))).resolve()
+            if patched_resolved in rp.parents or rp == patched_resolved:
+                after_results.append(r)
+            elif base_resolved in rp.parents or rp == base_resolved:
+                before_results.append(r)
+
+        before_keys = self._finding_keys(before_results, base_resolved)
+        after_keys = self._finding_keys(after_results, patched_resolved)
 
         return DeltaReport(
             tool="semgrep",

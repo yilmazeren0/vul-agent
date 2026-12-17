@@ -103,7 +103,12 @@ class OpenRewriteEngine:
         return yaml.safe_dump(doc, sort_keys=False)
 
     def apply_plan(
-        self, plan: SCAPlan, repo_path: Path, prefer_maven_plugin: bool = True
+        self,
+        plan: SCAPlan,
+        repo_path: Path,
+        prefer_maven_plugin: bool = True,
+        env: dict[str, str] | None = None,
+        timeout_seconds: int = 120,
     ) -> ApplyResult:
         if plan.strategy in {SCAStrategy.NEEDS_APPROVAL, SCAStrategy.NO_ACTION}:
             return ApplyResult(applied=False, engine="none", error=plan.approval_request or "No action")
@@ -123,8 +128,10 @@ class OpenRewriteEngine:
                         f"-Drewrite.activeRecipes={recipe_name}",
                     ],
                     cwd=repo_path,
+                    env=env,
                     capture_output=True,
                     text=True,
+                    timeout=timeout_seconds,
                     check=False,
                 )
                 if proc.returncode == 0:
@@ -134,6 +141,8 @@ class OpenRewriteEngine:
                         modified_files=sorted({c.pom_path for c in [*plan.changes, *plan.pinned_cleanups]}),
                         rewrite_recipe_yaml=recipe_yaml,
                     )
+            except subprocess.TimeoutExpired:
+                pass
             finally:
                 if recipe_file.exists():
                     recipe_file.unlink()

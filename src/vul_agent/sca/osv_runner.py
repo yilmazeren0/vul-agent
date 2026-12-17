@@ -142,7 +142,15 @@ class OSVScannerRunner:
         return shutil.which(self.osv_cmd) is not None
 
     def scan_repo(self, repo_path: Path, offline: bool = False) -> OSVScanResult:
-        cmd = [self.osv_cmd, "scan", "source", "--format=json", "--recursive", str(repo_path)]
+        cmd = [
+            self.osv_cmd,
+            "scan",
+            "source",
+            "--no-ignore",
+            "--format=json",
+            "--recursive",
+            str(repo_path),
+        ]
         if offline:
             cmd.append("--offline")
         proc = subprocess.run(cmd, capture_output=True, text=True, check=False)

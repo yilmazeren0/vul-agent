@@ -70,11 +70,21 @@ def extract_spring_endpoints(repo_path: Path, rel_files: list[str]) -> list[str]
 
 def find_matching_test_classes(repo_path: Path, rel_files: list[str]) -> list[str]:
     test_names: list[str] = []
-    test_files = list(repo_path.rglob("*Test.java"))
+    test_files = [
+        tf
+        for tf in repo_path.rglob("*Test.java")
+        if "target" not in tf.relative_to(repo_path).parts
+    ]
     for rel in rel_files:
         stem = Path(rel).stem
         for tf in test_files:
-            if stem in tf.stem and tf.stem not in test_names:
+            if tf.stem in test_names:
+                continue
+            if stem in tf.stem:
+                test_names.append(tf.stem)
+                continue
+            content = tf.read_text(encoding="utf-8", errors="ignore")
+            if re.search(rf"\b{re.escape(stem)}\b", content):
                 test_names.append(tf.stem)
     return test_names
 

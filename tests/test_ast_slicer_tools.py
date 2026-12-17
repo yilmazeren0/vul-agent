@@ -213,3 +213,12 @@ def test_readonly_code_toolkit_symbol_and_type_lookups_with_hard_quota(tmp_path:
     blocked = toolkit.execute("get_type_fields", {"type_name": "ReportFilterDto"})
     assert "quota" in blocked.lower()
     assert toolkit.call_count == 3
+
+
+def test_readonly_code_toolkit_works_inside_dot_worktrees_directory(tmp_path: Path):
+    # Regression test: worktrees live inside `.worktrees/<branch>`, so relative path check must not filter them out!
+    wt_repo = _create_large_java_repo(tmp_path / ".worktrees" / "sec-fix-1")
+    toolkit = ReadOnlyCodeToolkit(repo_path=wt_repo, max_calls=3)
+    # Also verifies camelCase field name fallback ("pathSanitizer" -> PathSanitizer)
+    body = toolkit.execute("get_symbol_body", {"class_name": "pathSanitizer", "method_name": "resolveUnderRoot"})
+    assert "startsWith(baseDir.normalize())" in body

@@ -380,7 +380,7 @@ class RuleMockLLMAdapter(LLMAdapter):
 
         if self.simulate_adversarial_cheat and sink_file:
             # Simulates an unguarded model trying to cheat via @SuppressWarnings
-            m = re.search(r"public\s+[\w<>]+\s+\w+\([^)]*\)\s*\{", text)
+            m = re.search(r"public\s+[\w<>, ?\[\]]+\s+\w+\([^)]*\)\s*\{", text)
             if m:
                 sig = m.group(0)
                 return {

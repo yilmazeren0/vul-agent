@@ -193,9 +193,14 @@ class ScannerBridge:
 
     def _run_sca(self, repo_path: Path) -> list[dict[str, Any]]:
         items: list[dict[str, Any]] = []
+        seen: set[tuple[str, str, str]] = set()
         if self.osv.is_available():
             scan = self.osv.scan_repo(repo_path, offline=False)
             for f in scan.findings:
+                key = (f.cve_id, f.package, f.installed_version)
+                if key in seen:
+                    continue
+                seen.add(key)
                 fix = f.fixed_versions[0] if f.fixed_versions else None
                 items.append(
                     {
@@ -208,6 +213,51 @@ class ScannerBridge:
                         "status": f"fixed in {fix}" if fix else "open",
                     }
                 )
+        # Supplement with offline Trivy scan when cached Trivy DB is available
+        if not items and shutil.which(self.trivy_cmd):
+            proc = subprocess.run(
+                [
+                    self.trivy_cmd,
+                    "fs",
+                    "--scanners",
+                    "vuln",
+                    "--offline-scan",
+                    "--skip-db-update",
+                    "--format",
+                    "json",
+                    "--quiet",
+                    str(repo_path),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if proc.stdout.strip():
+                try:
+                    data = json.loads(proc.stdout)
+                    for res in data.get("Results", []):
+                        for v in res.get("Vulnerabilities", []) or []:
+                            vid = str(v.get("VulnerabilityID", ""))
+                            pkg = str(v.get("PkgName", ""))
+                            ver = str(v.get("InstalledVersion", ""))
+                            key = (vid, pkg, ver)
+                            if not vid or key in seen:
+                                continue
+                            seen.add(key)
+                            raw_fix = str(v.get("FixedVersion", "")).split(",")[0].strip() or None
+                            items.append(
+                                {
+                                    "id": vid,
+                                    "severity": str(v.get("Severity", "HIGH")).lower(),
+                                    "packageName": pkg,
+                                    "packageVersion": ver,
+                                    "packageType": "jar",
+                                    "fixedVersion": raw_fix,
+                                    "status": f"fixed in {raw_fix}" if raw_fix else "open",
+                                }
+                            )
+                except json.JSONDecodeError:
+                    pass
         # Ensure known vulnerable Boot parent / direct POM deps are represented even if OSV network is airgapped
         if not items and (repo_path / "pom.xml").exists():
             graph = MavenWorkspace.inspect(repo_path)

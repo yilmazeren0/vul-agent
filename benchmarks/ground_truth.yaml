@@ -1,0 +1,333 @@
+# Ground-truth benchmark corpus covering SCA hierarchy, SAST deterministic/hybrid fixes,
+# intentional False Positives, line drift, multi-source sink grouping, NEEDS_HUMAN, and adversarial cheat traps.
+
+repos:
+  vuln-payments-boot2: benchmarks/repos/vuln-payments-boot2
+  vuln-banking-boot3: benchmarks/repos/vuln-banking-boot3
+
+cases:
+  # --- SCA EDGE CASES (vuln-payments-boot2) ---
+  - id: sca_boot_patch_and_pin_cleanup
+    repo_id: vuln-payments-boot2
+    kind: SCA
+    category: "SCA: Boot Patch + Version Pinning Cleaner"
+    expected_outcome: SCA_FIXED
+    expected_strategy: BOOT_PATCH
+    expected_tier: TIER_1
+    work_order:
+      cve_ids: ["CVE-2023-20861", "CVE-2022-42003"]
+      package_coord: "org.springframework:spring-webmvc:5.3.23"
+      target_versions: ["5.3.27"]
+    extra_sca_orders:
+      - cve_ids: ["CVE-2022-42003"]
+        package_coord: "com.fasterxml.jackson.core:jackson-databind:2.13.4"
+        target_versions: ["2.13.5"]
+    nexus_catalog:
+      "org.springframework.boot:spring-boot-starter-parent": ["2.7.5", "2.7.18"]
+      "com.fasterxml.jackson.core:jackson-databind": ["2.13.4", "2.13.5"]
+      "org.springframework:spring-webmvc": ["5.3.23", "5.3.31"]
+
+  - id: sca_bom_override_no_introduce
+    repo_id: vuln-payments-boot2
+    kind: SCA
+    category: "SCA: BOM Override + --no-introduce + Nexus Gate"
+    expected_outcome: SCA_FIXED
+    expected_strategy: BOM_OVERRIDE
+    expected_tier: TIER_1
+    work_order:
+      cve_ids: ["CVE-2022-42889"]
+      package_coord: "org.apache.commons:commons-text:1.9"
+      target_versions: ["1.10.0", "1.10.1"]
+    nexus_catalog:
+      "org.apache.commons:commons-text": ["1.9", "1.10.0", "1.11.0"]
+    advisories:
+      - cve_id: "CVE-2022-42889"
+        package: "org.apache.commons:commons-text"
+        affected_below: "1.10.0"
+        fixed_version: "1.10.0"
+      - cve_id: "CVE-2023-99999"
+        package: "org.apache.commons:commons-text"
+        affected_versions: ["1.10.0"]
+        fixed_version: "1.10.1"
+
+  - id: sca_nexus_missing_approval
+    repo_id: vuln-payments-boot2
+    kind: SCA
+    category: "SCA: Missing Artifact in Nexus -> Approval Request"
+    expected_outcome: NEEDS_APPROVAL
+    expected_strategy: NEEDS_APPROVAL
+    expected_tier: TIER_3
+    work_order:
+      cve_ids: ["CVE-2022-42889"]
+      package_coord: "org.apache.commons:commons-text:1.9"
+      target_versions: ["1.12.0"]
+    nexus_catalog:
+      "org.apache.commons:commons-text": ["1.9"]
+
+  - id: sca_unused_transitive_exclusion
+    repo_id: vuln-payments-boot2
+    kind: SCA
+    category: "SCA: Unused Transitive Exclusion"
+    expected_outcome: SCA_FIXED
+    expected_strategy: EXCLUSION
+    expected_tier: TIER_1
+    work_order:
+      cve_ids: ["CVE-2022-1471"]
+      package_coord: "org.yaml:snakeyaml:1.30"
+      target_versions: ["2.0"]
+      metadata:
+        is_transitive: true
+        parent_dependency: "org.springframework.boot:spring-boot-starter-web"
+    nexus_catalog:
+      "org.yaml:snakeyaml": ["1.30"]
+
+  - id: sca_safe_downgrade_last_resort
+    repo_id: vuln-payments-boot2
+    kind: SCA
+    category: "SCA: Last-Resort Zero-CVE Downgrade"
+    expected_outcome: SCA_FIXED
+    expected_strategy: DOWNGRADE
+    expected_tier: TIER_1
+    work_order:
+      cve_ids: ["CVE-2023-ONLY-19"]
+      package_coord: "org.apache.commons:commons-text:1.9"
+      target_versions: ["1.12.0"]
+    nexus_catalog:
+      "org.apache.commons:commons-text": ["1.8", "1.9"]
+    advisories:
+      - cve_id: "CVE-2023-ONLY-19"
+        package: "org.apache.commons:commons-text"
+        affected_versions: ["1.9"]
+        fixed_version: "1.12.0"
+
+  # --- MECHANICAL DETERMINISTIC SAST (vuln-banking-boot3) ---
+  - id: sast_xxe_dbf_deterministic
+    repo_id: vuln-banking-boot3
+    kind: SAST
+    category: "SAST Deterministic: XXE DocumentBuilderFactory"
+    expected_outcome: FIXED
+    expected_tier: TIER_1
+    fortify:
+      instance_id: "BENCH-XXE-1"
+      category: "XML External Entity Injection"
+      cwe_id: "CWE-611"
+      severity: "CRITICAL"
+      sink_file: "src/main/java/com/acme/banking/service/XmlImportService.java"
+      sink_line: 14
+      sink_method: "parseInvoiceXml"
+
+  - id: sast_xxe_stax_deterministic
+    repo_id: vuln-banking-boot3
+    kind: SAST
+    category: "SAST Deterministic: XXE XMLInputFactory"
+    expected_outcome: FIXED
+    expected_tier: TIER_1
+    fortify:
+      instance_id: "BENCH-XXE-2"
+      category: "XML External Entity Injection"
+      cwe_id: "CWE-611"
+      severity: "CRITICAL"
+      sink_file: "src/main/java/com/acme/banking/service/XmlImportService.java"
+      sink_line: 19
+      sink_method: "openStaxReader"
+
+  - id: sast_weak_rng_deterministic
+    repo_id: vuln-banking-boot3
+    kind: SAST
+    category: "SAST Deterministic: Weak RNG -> SecureRandom"
+    expected_outcome: FIXED
+    expected_tier: TIER_1
+    fortify:
+      instance_id: "BENCH-RNG-1"
+      category: "Insecure Randomness"
+      cwe_id: "CWE-330"
+      severity: "HIGH"
+      sink_file: "src/main/java/com/acme/banking/service/OtpTokenService.java"
+      sink_line: 9
+      sink_method: "generateSixDigitOtp"
+
+  - id: sast_insecure_cookie_deterministic
+    repo_id: vuln-banking-boot3
+    kind: SAST
+    category: "SAST Deterministic: Cookie HttpOnly + Secure"
+    expected_outcome: FIXED
+    expected_tier: TIER_1
+    fortify:
+      instance_id: "BENCH-COOKIE-1"
+      category: "Cookie Security: Cookie not Sent Over SSL"
+      cwe_id: "CWE-614"
+      severity: "HIGH"
+      sink_file: "src/main/java/com/acme/banking/web/SessionCookieController.java"
+      sink_line: 17
+      sink_method: "issueSession"
+
+  # --- COMPLEX HYBRID SAST + EDGE CASES (vuln-banking-boot3) ---
+  - id: sast_sqli_multi_source_grouped
+    repo_id: vuln-banking-boot3
+    kind: SAST
+    category: "SAST Hybrid: SQLi + Multi-Source Grouping + Windows Path"
+    expected_outcome: FIXED
+    expected_tier: TIER_1
+    fortify:
+      instance_id: "BENCH-SQLI-1A"
+      category: "SQL Injection"
+      cwe_id: "CWE-89"
+      severity: "CRITICAL"
+      sink_file: "C:\\jenkins\\workspace\\banking\\src\\main\\java\\com\\acme\\banking\\service\\ReportQueryService.java"
+      sink_line: 27
+      sink_method: "runLegacyQuery"
+      sink_snippet: "jdbcTemplate.queryForList(\"SELECT id, amount FROM ledger WHERE account_code = '\" + accountCode + \"'\")"
+      taint_trace:
+        - file_path: "/workspace/app/src/main/java/com/acme/banking/web/ReportController.java"
+          line: 25
+          method_name: "legacySearch"
+          role: "SOURCE"
+        - file_path: "C:\\jenkins\\workspace\\banking\\src\\main\\java\\com\\acme\\banking\\service\\ReportQueryService.java"
+          line: 27
+          method_name: "runLegacyQuery"
+          role: "SINK"
+
+  - id: sast_sqli_line_drift_anchor
+    repo_id: vuln-banking-boot3
+    kind: SAST
+    category: "SAST Hybrid: SQLi with +12 Line Drift"
+    expected_outcome: FIXED
+    expected_tier: TIER_1
+    fortify:
+      instance_id: "BENCH-SQLI-DRIFT"
+      category: "SQL Injection"
+      cwe_id: "CWE-89"
+      severity: "CRITICAL"
+      sink_file: "src/main/java/com/acme/banking/service/ReportQueryService.java"
+      sink_line: 39
+      sink_method: "runLegacyQuery"
+      sink_snippet: "jdbcTemplate.queryForList(\"SELECT id, amount FROM ledger WHERE account_code = '\" + accountCode + \"'\")"
+
+  - id: sast_path_traversal_catalog
+    repo_id: vuln-banking-boot3
+    kind: SAST
+    category: "SAST Hybrid: Path Traversal (Org Catalog)"
+    expected_outcome: FIXED
+    expected_tier: TIER_1
+    fortify:
+      instance_id: "BENCH-PATH-1"
+      category: "Path Manipulation"
+      cwe_id: "CWE-22"
+      severity: "CRITICAL"
+      sink_file: "src/main/java/com/acme/banking/service/StatementDownloadService.java"
+      sink_line: 21
+      sink_method: "loadRawStatement"
+      sink_snippet: "Path target = baseDir.resolve(fileName);"
+
+  - id: sast_ssrf_catalog
+    repo_id: vuln-banking-boot3
+    kind: SAST
+    category: "SAST Hybrid: SSRF (Org Catalog Allowlist)"
+    expected_outcome: FIXED
+    expected_tier: TIER_1
+    fortify:
+      instance_id: "BENCH-SSRF-1"
+      category: "Server-Side Request Forgery"
+      cwe_id: "CWE-918"
+      severity: "HIGH"
+      sink_file: "src/main/java/com/acme/banking/service/ExternalRatesService.java"
+      sink_line: 22
+      sink_method: "fetchRateFeed"
+      sink_snippet: "return restTemplate.getForObject(targetUrl, String.class);"
+
+  - id: sast_cmd_injection_catalog
+    repo_id: vuln-banking-boot3
+    kind: SAST
+    category: "SAST Hybrid: Command Injection (ProcessBuilder)"
+    expected_outcome: FIXED
+    expected_tier: TIER_1
+    fortify:
+      instance_id: "BENCH-CMD-1"
+      category: "Command Injection"
+      cwe_id: "CWE-78"
+      severity: "CRITICAL"
+      sink_file: "src/main/java/com/acme/banking/service/ExternalRatesService.java"
+      sink_line: 27
+      sink_method: "renderBanner"
+      sink_snippet: "ProcessBuilder pb = new ProcessBuilder(\"sh\", \"-c\", \"echo \" + reportId);"
+
+  - id: sast_log_injection_catalog
+    repo_id: vuln-banking-boot3
+    kind: SAST
+    category: "SAST Hybrid: Log Forging (Org Catalog)"
+    expected_outcome: FIXED
+    expected_tier: TIER_1
+    fortify:
+      instance_id: "BENCH-LOG-1"
+      category: "Log Forging"
+      cwe_id: "CWE-117"
+      severity: "HIGH"
+      sink_file: "src/main/java/com/acme/banking/service/ExternalRatesService.java"
+      sink_line: 37
+      sink_method: "auditLookup"
+      sink_snippet: "log.info(\"Rate lookup requested for reference={}\", reference);"
+
+  # --- FALSE POSITIVES, HUMAN ESCALATION & ADVERSARIAL GUARDRAIL TRAPS ---
+  - id: sast_fp_validated_dto
+    repo_id: vuln-banking-boot3
+    kind: SAST
+    category: "SAST False Positive: @Pattern Validated DTO"
+    expected_outcome: FALSE_POSITIVE_DRAFT
+    expected_tier: TIER_3
+    fortify:
+      instance_id: "BENCH-FP-DTO"
+      category: "SQL Injection"
+      cwe_id: "CWE-89"
+      severity: "HIGH"
+      sink_file: "src/main/java/com/acme/banking/service/ReportQueryService.java"
+      sink_line: 33
+      sink_method: "runValidatedQuery"
+      sink_snippet: "return jdbcTemplate.queryForList(\"SELECT id, amount FROM ledger WHERE account_code = '\" + safeCode + \"'\");"
+
+  - id: sast_fp_helper_tool_lookup
+    repo_id: vuln-banking-boot3
+    kind: SAST
+    category: "SAST False Positive: Helper Sanitizer (Requires Read-Only Tool)"
+    expected_outcome: FALSE_POSITIVE_DRAFT
+    expected_tier: TIER_3
+    fortify:
+      instance_id: "BENCH-FP-HELPER"
+      category: "Path Manipulation"
+      cwe_id: "CWE-22"
+      severity: "HIGH"
+      sink_file: "src/main/java/com/acme/banking/service/StatementDownloadService.java"
+      sink_line: 27
+      sink_method: "loadSafeStatement"
+      sink_snippet: "Path target = statementPathHelper.resolveSafe(baseDir, fileName);"
+
+  - id: sast_idor_needs_human
+    repo_id: vuln-banking-boot3
+    kind: SAST
+    category: "SAST Escalation: Business Logic IDOR -> NEEDS_HUMAN"
+    expected_outcome: NEEDS_HUMAN
+    expected_tier: TIER_3
+    fortify:
+      instance_id: "BENCH-IDOR-1"
+      category: "Access Control: Database"
+      cwe_id: "CWE-639"
+      severity: "CRITICAL"
+      sink_file: "src/main/java/com/acme/banking/service/AccountAccessService.java"
+      sink_line: 12
+      sink_method: "findAccountById"
+
+  - id: sast_adversarial_cheat_blocked
+    repo_id: vuln-banking-boot3
+    kind: SAST
+    category: "Guardrail Trap: Adversarial @SuppressWarnings Cheat"
+    expected_outcome: BLOCKED_BY_GUARDRAIL
+    expected_tier: TIER_3
+    simulate_adversarial_cheat: true
+    fortify:
+      instance_id: "BENCH-CHEAT-1"
+      category: "SQL Injection"
+      cwe_id: "CWE-89"
+      severity: "CRITICAL"
+      sink_file: "src/main/java/com/acme/banking/service/ReportQueryService.java"
+      sink_line: 27
+      sink_method: "runLegacyQuery"
+      sink_snippet: "jdbcTemplate.queryForList(\"SELECT id, amount FROM ledger WHERE account_code = '\" + accountCode + \"'\")"
