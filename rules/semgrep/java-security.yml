@@ -1,0 +1,116 @@
+rules:
+  - id: java-sqli-jdbc-concat
+    languages: [java]
+    severity: ERROR
+    message: "Potential SQL Injection via string concatenation in JdbcTemplate query."
+    metadata:
+      cwe: "CWE-89"
+      fortify_category: "SQL Injection"
+    patterns:
+      - pattern-either:
+          - pattern: $JDBC.queryForList($SQL + $VAR, ...)
+          - pattern: $JDBC.queryForList($SQL + $VAR + $TAIL, ...)
+          - pattern: $JDBC.query($SQL + $VAR, ...)
+          - pattern: $JDBC.query($SQL + $VAR + $TAIL, ...)
+          - pattern: $JDBC.execute($SQL + $VAR)
+          - pattern: $JDBC.update($SQL + $VAR, ...)
+
+  - id: java-xxe-documentbuilder
+    languages: [java]
+    severity: ERROR
+    message: "DocumentBuilderFactory instantiated without disabling DOCTYPE declarations (XXE)."
+    metadata:
+      cwe: "CWE-611"
+      fortify_category: "XML External Entity Injection"
+    patterns:
+      - pattern: |
+          DocumentBuilderFactory $DBF = DocumentBuilderFactory.newInstance();
+      - pattern-not-inside: |
+          DocumentBuilderFactory $DBF = DocumentBuilderFactory.newInstance();
+          ...
+          $DBF.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true);
+          ...
+
+  - id: java-xxe-xmlinputfactory
+    languages: [java]
+    severity: ERROR
+    message: "XMLInputFactory instantiated without disabling DTD / external entities (XXE)."
+    metadata:
+      cwe: "CWE-611"
+      fortify_category: "XML External Entity Injection"
+    patterns:
+      - pattern: |
+          XMLInputFactory $XIF = XMLInputFactory.newInstance();
+      - pattern-not-inside: |
+          XMLInputFactory $XIF = XMLInputFactory.newInstance();
+          ...
+          $XIF.setProperty(XMLInputFactory.IS_SUPPORTING_EXTERNAL_ENTITIES, false);
+          ...
+
+  - id: java-weak-rng-util-random
+    languages: [java]
+    severity: WARNING
+    message: "Use of predictable java.util.Random instead of java.security.SecureRandom."
+    metadata:
+      cwe: "CWE-330"
+      fortify_category: "Insecure Randomness"
+    pattern: new Random(...)
+
+  - id: java-insecure-cookie-flags
+    languages: [java]
+    severity: WARNING
+    message: "Cookie added to response without explicit HttpOnly and Secure flags."
+    metadata:
+      cwe: "CWE-614"
+      fortify_category: "Cookie Security: Cookie not Sent Over SSL"
+    patterns:
+      - pattern: $RESP.addCookie($COOKIE);
+      - pattern-not-inside: |
+          ...
+          $COOKIE.setHttpOnly(true);
+          ...
+          $COOKIE.setSecure(true);
+          ...
+          $RESP.addCookie($COOKIE);
+
+  - id: java-path-traversal-resolve
+    languages: [java]
+    severity: ERROR
+    message: "Potential Path Traversal: user-controlled path resolved without canonical containment check."
+    metadata:
+      cwe: "CWE-22"
+      fortify_category: "Path Manipulation"
+    patterns:
+      - pattern-either:
+          - pattern: Path $P = $BASE.resolve($USER);
+          - pattern: Path $P = Paths.get($BASE, $USER);
+      - pattern-not-inside: |
+          ...
+          PathSanitizer.resolveUnderRoot(...)
+          ...
+      - pattern-not-inside: |
+          ...
+          if (!$P.startsWith(...)) { ... }
+          ...
+
+  - id: java-ssrf-resttemplate
+    languages: [java]
+    severity: ERROR
+    message: "Potential SSRF: RestTemplate invoked with unvalidated dynamic URL."
+    metadata:
+      cwe: "CWE-918"
+      fortify_category: "Server-Side Request Forgery"
+    patterns:
+      - pattern: $RT.getForObject($URL, String.class)
+      - pattern-not: $RT.getForObject("...", String.class)
+      - pattern-not: $RT.getForObject(com.acme.banking.security.UrlAllowlistValidator.validateApprovedInternalHost(...), ...)
+      - pattern-not: $RT.getForObject(UrlAllowlistValidator.validateApprovedInternalHost(...), ...)
+
+  - id: java-cmd-injection-processbuilder
+    languages: [java]
+    severity: ERROR
+    message: "OS Command Injection via shell invocation with concatenated argument."
+    metadata:
+      cwe: "CWE-78"
+      fortify_category: "Command Injection"
+    pattern: new ProcessBuilder("sh", "-c", $CMD + $ARG)
