@@ -1,0 +1,53 @@
+organization: Enterprise Bank SecEng
+
+sanitizers:
+  - name: PathSanitizer
+    cwe: CWE-22
+    class_fqn: com.acme.banking.security.PathSanitizer
+    method_signature: "Path resolveUnderRoot(Path baseDir, String userPath)"
+    usage_example: "Path safe = PathSanitizer.resolveUnderRoot(BASE_DIR, filename);"
+    notes: "Normalizes path, rejects traversal '..' and verifies startsWith(baseDir.toRealPath())."
+
+  - name: SqlInputValidator
+    cwe: CWE-89
+    class_fqn: com.acme.banking.security.SqlInputValidator
+    method_signature: "String requireAlphanumericCode(String input)"
+    usage_example: "String code = SqlInputValidator.requireAlphanumericCode(rawCode);"
+    notes: "Prefer JdbcTemplate parameterized queries (?); use validator for allowlisted identifiers."
+
+  - name: UrlAllowlistValidator
+    cwe: CWE-918
+    class_fqn: com.acme.banking.security.UrlAllowlistValidator
+    method_signature: "URI validateApprovedInternalHost(String rawUrl)"
+    usage_example: "URI safeUri = UrlAllowlistValidator.validateApprovedInternalHost(targetUrl);"
+    notes: "Blocks private metadata IPs (169.254.169.254), non-https schemes, and unapproved hosts."
+
+  - name: LogSanitizer
+    cwe: CWE-117
+    class_fqn: com.acme.banking.security.LogSanitizer
+    method_signature: "String cleanForLog(String value)"
+    usage_example: "log.info(\"Transfer requested: {}\", LogSanitizer.cleanForLog(reference));"
+    notes: "Strips CR/LF/control characters to prevent log forging."
+
+  - name: CommandArgAllowlist
+    cwe: CWE-78
+    class_fqn: com.acme.banking.security.CommandArgAllowlist
+    method_signature: "String requireSafeReportId(String reportId)"
+    usage_example: "String id = CommandArgAllowlist.requireSafeReportId(rawId);"
+    notes: "Allows only ^[A-Za-z0-9_-]{1,32}$ and forbids shell metacharacters."
+
+allowed_import_prefixes:
+  - java.
+  - javax.
+  - jakarta.
+  - org.springframework.
+  - org.slf4j.
+  - org.apache.commons.lang3.
+  - org.owasp.encoder.
+  - com.acme.
+  - java.security.SecureRandom
+
+noise_suppression_rules:
+  - "Fields validated by @Pattern('^[A-Z0-9_-]+$') or Java enum binding cannot carry SQL/command injection payloads."
+  - "Paths resolved strictly via PathSanitizer.resolveUnderRoot(...) are protected against CWE-22 path traversal."
+  - "Spring Data JPA derived queries and JdbcTemplate with ? placeholders are parameterized and not vulnerable to CWE-89."

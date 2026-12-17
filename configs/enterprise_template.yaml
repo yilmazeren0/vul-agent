@@ -1,0 +1,48 @@
+# Enterprise deployment configuration template (air-gapped / corporate network)
+# Swap from local_default.yaml purely by configuration — zero code changes required.
+profile: enterprise
+db_path: /var/lib/vul-agent/learning.sqlite
+output_dir: /var/lib/vul-agent/deliveries
+
+network:
+  ca_bundle_path: /etc/ssl/certs/corp-root-ca.pem
+  https_proxy: http://proxy.corp.internal:8080
+  timeout_seconds: 90.0
+
+adapters:
+  jira_mode: http
+  jira_base_url: https://jira.corp.internal
+  jira_token_env: JIRA_API_TOKEN
+  fortify_mode: ssc_rest
+  fortify_ssc_url: https://fortify-ssc.corp.internal/ssc
+  fortify_token_env: FORTIFY_SSC_TOKEN
+  nexus_mode: http
+  nexus_base_url: https://nexus.corp.internal
+  nexus_repo_name: maven-approved-releases
+
+llm:
+  mode: openai_compatible
+  base_url: https://llm-gateway.corp.internal/v1
+  api_key_env: VUL_AGENT_LLM_API_KEY
+  model: qwen-3.8-27b
+  temperature: 0.0
+  max_tokens: 2048
+  max_tool_calls: 3
+
+sast:
+  token_budget_min: 4000
+  token_budget_max: 6000
+  org_catalog_path: configs/org_security_catalog.yaml
+  semgrep_rules_path: rules/semgrep/java-security.yml
+
+verification:
+  max_fix_retries: 3
+  max_diff_lines: 80
+  java_home: /usr/lib/jvm/temurin-17-jdk
+  maven_cmd: mvn
+  osv_scanner_cmd: osv-scanner
+  semgrep_cmd: semgrep
+  trivy_cmd: trivy
+  prefer_openrewrite_plugin: true
+  worktree_root: /tmp/vul-agent-worktrees
+  maven_offline: true

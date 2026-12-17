@@ -1,0 +1,58 @@
+profile: local_mock
+db_path: .vul-agent/learning.sqlite
+output_dir: .vul-agent/deliveries
+
+network:
+  ca_bundle_path: null
+  timeout_seconds: 60.0
+
+adapters:
+  jira_mode: fixture
+  jira_base_url: http://127.0.0.1:8787
+  fortify_mode: fpr_streaming
+  fortify_ssc_url: http://127.0.0.1:8787/ssc
+  nexus_mode: fixture
+  nexus_base_url: http://127.0.0.1:8787
+  nexus_repo_name: maven-public
+
+llm:
+  # Switch to openai_compatible + set VUL_AGENT_LLM_API_KEY and base_url for remote Qwen 3.8 27B
+  mode: rule_mock
+  base_url: http://localhost:8000/v1
+  api_key_env: VUL_AGENT_LLM_API_KEY
+  model: qwen-3.8-27b
+  temperature: 0.0
+  max_tokens: 2048
+  max_tool_calls: 3
+
+sast:
+  token_budget_min: 4000
+  token_budget_max: 6000
+  org_catalog_path: configs/org_security_catalog.yaml
+  semgrep_rules_path: rules/semgrep/java-security.yml
+
+verification:
+  max_fix_retries: 3
+  max_diff_lines: 80
+  java_home: null
+  maven_cmd: mvn
+  osv_scanner_cmd: osv-scanner
+  semgrep_cmd: semgrep
+  trivy_cmd: trivy
+  prefer_openrewrite_plugin: false
+  worktree_root: .worktrees
+  maven_offline: false
+
+ablation:
+  enable_deterministic_router: true
+  enable_ast_slicer: true
+  enable_org_catalog: true
+  enable_golden_fix: true
+  enable_learned_guidance: true
+  enable_readonly_tools: true
+  enable_fp_adversary: true
+  enable_finding_validator: true
+  enable_diff_auditor: true
+  enable_semgrep_rescan: true
+  enable_delta_compat: true
+  enable_pinning_cleaner: true
