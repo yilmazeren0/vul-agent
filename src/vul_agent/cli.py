@@ -27,6 +27,8 @@ console = Console()
 
 
 def _build_llm(cfg: VulAgentConfig, simulate_adversarial_cheat: bool = False):
+    if simulate_adversarial_cheat:
+        return RuleMockLLMAdapter(simulate_adversarial_cheat=True)
     if cfg.llm.mode == "openai_compatible":
         adapter = OpenAICompatibleLLMAdapter(cfg.llm, cfg.network)
         if cfg.llm.record_file:
@@ -36,7 +38,7 @@ def _build_llm(cfg: VulAgentConfig, simulate_adversarial_cheat: bool = False):
         if not cfg.llm.replay_file:
             raise typer.BadParameter("llm.replay_file must be set in record_replay mode")
         return RecordReplayLLMAdapter(Path(cfg.llm.replay_file), delegate=None, mode="replay")
-    return RuleMockLLMAdapter(simulate_adversarial_cheat=simulate_adversarial_cheat)
+    return RuleMockLLMAdapter(simulate_adversarial_cheat=False)
 
 
 @app.command()

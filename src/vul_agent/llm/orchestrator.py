@@ -261,22 +261,29 @@ class MultiRoleLLMOrchestrator:
                 **stats,
             )
 
+        catalog_block = (
+            f"\n\n### Approved Org Security Catalog\n{context_slice.org_catalog_prompt}"
+            if context_slice.org_catalog_prompt
+            else ""
+        )
         validator_prompt = (
             f"Target Security Requirement: Remediate {work_order.cwe_id or work_order.category} "
             f"at {context_slice.sink_file}:{context_slice.anchored_sink_line}.\n\n"
             f"### BEFORE (Original Sink Method)\n```java\n{context_slice.sink_method_code}\n```\n\n"
-            f"### AFTER (Patched Code Slice)\n```java\n{last_verify.patched_slice_code}\n```\n\n"
+            f"### AFTER (Patched Code Slice)\n```java\n{last_verify.patched_slice_code}\n```"
+            f"{catalog_block}\n\n"
             "Independently confirm whether the vulnerability is closed without introducing new flaws."
         )
+        val_tools, val_exec = _fresh_toolkit()
         try:
             val_res = self.llm.complete_json(
                 role="finding_validator",
                 system_prompt=FINDING_VALIDATOR_SYSTEM_PROMPT,
                 messages=[{"role": "user", "content": validator_prompt}],
                 response_model=ValidatorVerdict,
-                tools=None,
-                tool_executor=None,
-                max_tool_calls=0,
+                tools=val_tools,
+                tool_executor=val_exec,
+                max_tool_calls=min(2, self.max_tool_calls),
             )
         except (ValueError, RuntimeError, httpx.HTTPError) as exc:
             return LLMOrchestrationResult(

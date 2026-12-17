@@ -44,6 +44,83 @@ def materialize_git_repo(source_dir: Path, dest_dir: Path) -> Path:
     return dest_dir
 
 
+# Maps FindSecBugs bug types to (CWE, Fortify Category) for authentic .fpr / SSC translation
+FINDSECBUGS_MAP: dict[str, tuple[str, str]] = {
+    "SQL_INJECTION_JDBC": ("CWE-89", "SQL Injection"),
+    "SQL_INJECTION_SPRING_JDBC": ("CWE-89", "SQL Injection"),
+    "SQL_NONCONSTANT_STRING_PASSED_TO_EXECUTE": ("CWE-89", "SQL Injection"),
+    "PATH_TRAVERSAL_IN": ("CWE-22", "Path Manipulation"),
+    "PATH_TRAVERSAL_OUT": ("CWE-22", "Path Manipulation"),
+    "XXE_DOCUMENT": ("CWE-611", "XML External Entity Injection"),
+    "XXE_SAXPARSER": ("CWE-611", "XML External Entity Injection"),
+    "XXE_XMLREADER": ("CWE-611", "XML External Entity Injection"),
+    "PREDICTABLE_RANDOM": ("CWE-330", "Insecure Randomness"),
+    "COOKIE_WITHOUT_HTTPONLY": ("CWE-1004", "Cookie Security: HttpOnly not Set"),
+    "INSECURE_COOKIE": ("CWE-614", "Cookie Security: Cookie not Sent Over SSL"),
+    "COMMAND_INJECTION": ("CWE-78", "Command Injection"),
+    "URLCONNECTION_SSRF_FD": ("CWE-918", "Server-Side Request Forgery"),
+    "OBJECT_DESERIALIZATION": ("CWE-502", "Unsafe Deserialization"),
+    "CRLF_INJECTION_LOGS": ("CWE-117", "Log Forging"),
+}
+
+
+def parse_spotbugs_findsecbugs_xml(
+    xml_path: Path, repo_path: Path, start_issue_id: int = 5000
+) -> list[dict[str, Any]]:
+    """Converts real SpotBugs + FindSecBugs XML output into Fortify-compatible finding records."""
+    if not xml_path.exists():
+        return []
+    tree = ET.parse(str(xml_path))
+    root = tree.getroot()
+    records: list[dict[str, Any]] = []
+    idx = 0
+    for bug in root.findall(".//BugInstance"):
+        btype = bug.attrib.get("type", "")
+        if btype not in FINDSECBUGS_MAP:
+            continue
+        cwe, category = FINDSECBUGS_MAP[btype]
+        priority = int(bug.attrib.get("priority", "2") or 2)
+        severity = "CRITICAL" if priority == 1 else "HIGH"
+        src_line = bug.find("SourceLine")
+        method_el = bug.find("Method")
+        if src_line is None:
+            continue
+        rel_source = src_line.attrib.get("sourcepath", "")
+        line = int(src_line.attrib.get("start", "1") or 1)
+        method_name = method_el.attrib.get("name", "") if method_el is not None else ""
+
+        # Resolve Java source path inside repo
+        matched_rel = rel_source
+        if rel_source:
+            for cand in repo_path.rglob(Path(rel_source).name):
+                if cand.as_posix().endswith(rel_source):
+                    matched_rel = cand.relative_to(repo_path).as_posix()
+                    break
+
+        snippet = ""
+        full_file = repo_path / matched_rel
+        if full_file.exists():
+            lines = full_file.read_text(encoding="utf-8", errors="ignore").splitlines()
+            if 0 <= line - 1 < len(lines):
+                snippet = lines[line - 1].strip()
+
+        idx += 1
+        records.append(
+            {
+                "issue_id": start_issue_id + idx,
+                "instance_id": f"FSB-{idx:04d}-{cwe}",
+                "category": category,
+                "cwe": cwe,
+                "severity": severity,
+                "sink_file": matched_rel,
+                "sink_line": line,
+                "sink_method": method_name,
+                "snippet": snippet,
+            }
+        )
+    return records
+
+
 class ScannerBridge:
     """
     Runs real local open-source scanners (OSV-Scanner, optional Trivy, and Semgrep) against a

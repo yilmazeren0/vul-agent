@@ -15,35 +15,27 @@ uv run vul-agent scan-bridge benchmarks/repos/vuln-banking-boot3 .vul-agent/scan
 uv run vul-agent scan-bridge benchmarks/repos/vuln-payments-boot2 .vul-agent/scans/payments --repo-id vuln-payments-boot2
 ```
 
-### 3. Uzak OpenAI-Uyumlu LLM'e Bağlanma (Örn. Qwen 3.8 27B)
-`configs/local_default.yaml` veya `configs/enterprise_template.yaml` içinde yalnızca konfigürasyonu değiştirin (kod değişikliği gerekmez):
-```yaml
-llm:
-  mode: openai_compatible
-  base_url: https://your-remote-llm-gateway/v1
-  api_key_env: VUL_AGENT_LLM_API_KEY
-  model: qwen-3.8-27b
-  temperature: 0.0
-```
-Ardından:
+### 3. Canlı Uzak LLM ile Çalıştırma (`../task-manager-app` uyumlu `.env` + `local_live_llm.yaml`)
+`.env.example` dosyasını `.env` olarak kopyalayıp (`NVIDIA_BASE_URL`, `NVIDIA_API_KEY`, `NVIDIA_MODEL`, `NVIDIA_REASONING_EFFORT`) canlı A/B benchmark'ı doğrudan çalıştırabilirsiniz (`.env` git-ignored):
 ```bash
-export VUL_AGENT_LLM_API_KEY="..."
-uv run vul-agent eval --config configs/local_default.yaml --report benchmarks/reports/remote_llm_eval.md
+uv run vul-agent eval -c configs/local_live_llm.yaml --report benchmarks/reports/live_llm_eval_report.md
 ```
+Kurum içi **Qwen 3.8 27B** gateway'e geçiş için yalnızca `configs/enterprise_template.yaml` dosyasını kullanın (kod değişikliği gerekmez).
 
-### 4. A/B Ablasyon Benchmark'ını Çalıştırma (19 Edge-Case × 5 Profil)
+### 4. A/B Ablasyon Benchmark'ını Çalıştırma (19 Edge-Case × Ablasyon Profilleri)
 Gerçek Maven derleme + JUnit 5 test + Semgrep mikro re-scan ile:
 ```bash
-uv run vul-agent eval --report benchmarks/reports/latest_eval_report.md
+uv run vul-agent eval -c configs/local_live_llm.yaml --report benchmarks/reports/live_llm_eval_report.md
 ```
-Hızlı (Maven atlayarak):
+Offline deterministik mock simülatörle hızlı regresyon:
 ```bash
 uv run vul-agent eval --skip-maven --report benchmarks/reports/fast_eval_report.md
 ```
 
 ### 5. Açık Kaynak Zafiyetli Java Repolarını Çekme & Tarama
+`JoyChou93/java-sec-code`, `snyk-labs/java-goof` ve `OWASP-Benchmark/BenchmarkJava` desteklenir:
 ```bash
-uv run python benchmarks/fetch_oss_repos.py java-goof spring-petclinic-legacy
+uv run python benchmarks/fetch_oss_repos.py java-sec-code java-goof
 ```
 
 ### 6. Yerel Mock Kurumsal Sunucu (Jira + Fortify SSC `/ssc/api/v1` + Nexus 3)

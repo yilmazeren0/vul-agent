@@ -49,10 +49,16 @@ class PrismaJsonAdapter(PrismaAdapter):
             repo_id = result.get("id") or result.get("name") or "unknown-repo"
             pkg_type_lookup: dict[tuple[str, str], str] = {}
             for pkg in result.get("packages", []):
-                p_name = str(pkg.get("name", ""))
-                p_ver = str(pkg.get("version", ""))
-                p_type = str(pkg.get("type", "")).lower()
-                pkg_type_lookup[(p_name, p_ver)] = p_type
+                # Support both legacy flat packages[] and modern Prisma Cloud grouped {pkgsType, pkgs[]}
+                if "pkgs" in pkg and isinstance(pkg["pkgs"], list):
+                    grp_type = str(pkg.get("pkgsType") or pkg.get("type") or "").lower()
+                    for sub in pkg["pkgs"]:
+                        pkg_type_lookup[(str(sub.get("name", "")), str(sub.get("version", "")))] = grp_type
+                else:
+                    p_name = str(pkg.get("name", ""))
+                    p_ver = str(pkg.get("version", ""))
+                    p_type = str(pkg.get("type", "")).lower()
+                    pkg_type_lookup[(p_name, p_ver)] = p_type
 
             for vuln in result.get("vulnerabilities", []):
                 pkg_name = str(vuln.get("packageName") or vuln.get("package_name") or "")

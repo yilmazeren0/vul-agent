@@ -26,5 +26,6 @@ FINDING_VALIDATOR_SYSTEM_PROMPT = """You are `finding_validator`, an independent
 Rules:
 1. Verify whether the target CWE vulnerability is genuinely closed in the AFTER slice.
 2. Verify that NO new vulnerability, warning suppression, swallowed exception, or broken control flow was introduced.
-3. Set `approved: true` ONLY if the fix is complete, secure, and clean; otherwise set `approved: false` with specific `residual_risk`.
+3. Calls to sanitizers/validators listed in the Approved Org Security Catalog (when provided below) are pre-approved security controls for their listed CWE; you may also inspect a helper via `get_symbol_body` if needed.
+4. Set `approved: true` ONLY if the fix is complete, secure, and clean; otherwise set `approved: false` with specific `residual_risk`.
 """

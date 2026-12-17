@@ -57,25 +57,43 @@ def extract_json_payload(raw_text: str) -> dict[str, Any]:
     raise ValueError(f"Could not extract valid JSON object from LLM output: {last_err}")
 
 
+def _extract_message_text(message: dict[str, Any]) -> str:
+    content = message.get("content")
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = [
+            str(item.get("text", ""))
+            for item in content
+            if isinstance(item, dict) and isinstance(item.get("text"), str)
+        ]
+        return "".join(parts)
+    return ""
+
+
 class OpenAICompatibleLLMAdapter(LLMAdapter):
-    """Remote OpenAI-compatible chat completions adapter (e.g., remote Qwen 3.8 27B gateway)."""
+    """Remote OpenAI-compatible chat completions adapter (mirrors ../task-manager-app NVIDIA/gateway client)."""
 
     def __init__(
         self,
         cfg: LLMConfig,
         network: NetworkConfig | None = None,
         client: httpx.Client | None = None,
+        poll_interval_seconds: float = 1.0,
+        max_poll_attempts: int = 45,
     ):
         self.cfg = cfg
         self.network = network or NetworkConfig()
         self._client = client
         self._owned_client: httpx.Client | None = None
+        self.poll_interval_seconds = poll_interval_seconds
+        self.max_poll_attempts = max_poll_attempts
 
     def _get_client(self) -> httpx.Client:
         if self._client is not None:
             return self._client
         if self._owned_client is None:
-            self._owned_client = self.network.build_httpx_client(self.cfg.base_url)
+            self._owned_client = self.network.build_httpx_client(self.cfg.resolved_base_url())
         return self._owned_client
 
     def close(self) -> None:
@@ -85,10 +103,34 @@ class OpenAICompatibleLLMAdapter(LLMAdapter):
 
     def _headers(self) -> dict[str, str]:
         headers = {"Content-Type": "application/json", "Accept": "application/json"}
-        api_key = os.environ.get(self.cfg.api_key_env, "")
+        api_key = self.cfg.resolved_api_key()
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
         return headers
+
+    def _resolve_response_or_poll(
+        self, client: httpx.Client, base_url: str, resp: httpx.Response
+    ) -> dict[str, Any]:
+        """Handles both synchronous 200 responses and NVIDIA NIM 202 async status polling."""
+        if resp.status_code != 202:
+            resp.raise_for_status()
+            return resp.json()
+
+        payload = resp.json()
+        req_id = payload.get("requestId") or payload.get("request_id") or payload.get("id")
+        if not req_id:
+            raise RuntimeError("Upstream returned 202 Accepted without requestId")
+
+        for _ in range(self.max_poll_attempts):
+            if self.poll_interval_seconds > 0:
+                time.sleep(self.poll_interval_seconds)
+            poll = client.get(f"{base_url}/status/{req_id}", headers=self._headers())
+            if poll.status_code == 202:
+                continue
+            poll.raise_for_status()
+            return poll.json()
+
+        raise RuntimeError(f"Upstream async request {req_id} timed out after {self.max_poll_attempts} polls")
 
     def complete_json(
         self,
@@ -102,6 +144,10 @@ class OpenAICompatibleLLMAdapter(LLMAdapter):
     ) -> LLMCallResult[T]:
         t0 = time.perf_counter()
         client = self._get_client()
+        base_url = self.cfg.resolved_base_url()
+        model = self.cfg.resolved_model()
+        reasoning_effort = self.cfg.resolved_reasoning_effort()
+
         schema = response_model.model_json_schema()
         schema_note = (
             "\n\nRespond ONLY with a valid JSON object strictly matching this JSON Schema:\n"
@@ -121,26 +167,33 @@ class OpenAICompatibleLLMAdapter(LLMAdapter):
         repair_attempted = False
 
         for _ in range(max_turns):
+            effective_temp = 1.0 if model.startswith("deepseek-ai/") else self.cfg.temperature
             payload: dict[str, Any] = {
-                "model": self.cfg.model,
-                "temperature": self.cfg.temperature,
+                "model": model,
+                "temperature": effective_temp,
+                "top_p": self.cfg.top_p,
+                "seed": self.cfg.seed,
+                "stream": False,
                 "max_tokens": self.cfg.max_tokens,
                 "messages": conversation,
             }
+            if model.startswith("moonshotai/"):
+                payload["chat_template_kwargs"] = {"thinking": self.cfg.thinking}
+            if reasoning_effort:
+                payload["reasoning_effort"] = reasoning_effort
             if tools and tool_executor and tool_calls_made < max_tool_calls:
                 payload["tools"] = tools
                 payload["tool_choice"] = "auto"
 
             resp = client.post(
-                f"{self.cfg.base_url.rstrip('/')}/chat/completions",
+                f"{base_url}/chat/completions",
                 json=payload,
                 headers=self._headers(),
             )
-            resp.raise_for_status()
-            data = resp.json()
-            usage = data.get("usage", {})
-            total_prompt += int(usage.get("prompt_tokens", 0))
-            total_completion += int(usage.get("completion_tokens", 0))
+            data = self._resolve_response_or_poll(client, base_url, resp)
+            usage = data.get("usage", {}) or {}
+            total_prompt += int(usage.get("prompt_tokens", 0) or 0)
+            total_completion += int(usage.get("completion_tokens", 0) or 0)
 
             choice = data["choices"][0]
             msg = choice["message"]
@@ -170,7 +223,7 @@ class OpenAICompatibleLLMAdapter(LLMAdapter):
                     )
                 continue
 
-            raw_content = msg.get("content") or ""
+            raw_content = _extract_message_text(msg)
             try:
                 parsed_dict = extract_json_payload(raw_content)
                 parsed = response_model.model_validate(parsed_dict)

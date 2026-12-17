@@ -123,10 +123,37 @@ def test_isolated_three_role_pipeline_confirms_fixes_and_validates(tmp_path: Pat
     assert len(llm.calls[0]["messages"]) == 1
     assert len(llm.calls[1]["messages"]) == 1
     assert len(llm.calls[2]["messages"]) == 1
-    # Validator sees patched code, NOT adversary's reasoning or fixer's monologue
+    # Validator sees patched code AND approved Org Security Catalog, NOT adversary's reasoning
     validator_prompt = llm.calls[2]["messages"][0]["content"]
     assert "SELECT * FROM t WHERE c=?" in validator_prompt
     assert res.total_tokens == 390 * 3
+
+
+def test_finding_validator_receives_org_catalog_context_in_clean_session(tmp_path: Path):
+    wo, ctx = _sample_wo_and_ctx(tmp_path)
+    ctx.org_catalog_prompt = "- PathSanitizer (`com.acme.banking.security.PathSanitizer`): resolveUnderRoot"
+    block = SearchReplaceBlock(
+        file_path="src/main/java/com/acme/Repo.java",
+        search='"SELECT * FROM t WHERE c=\'" + c + "\'"',
+        replace='"SELECT * FROM t WHERE c=?", c',
+        rationale="Parameterize SQL",
+    )
+    llm = ScriptedLLMAdapter(
+        [
+            AdversaryVerdict(decision="CONFIRM", confidence=0.9, reasoning="real"),
+            FixProposal(status="PATCH", blocks=[block], summary="fixed"),
+            ValidatorVerdict(approved=True, reasoning="confirmed with approved catalog"),
+        ]
+    )
+    res = MultiRoleLLMOrchestrator(llm=llm).run_sast_session(
+        wo,
+        ctx,
+        toolkit=None,
+        verify_callback=lambda p, a: VerifyStepOutput(ok=True, patched_slice_code="safe"),
+    )
+    assert res.outcome == "PATCHED_VALIDATED"
+    assert "Approved Org Security Catalog" in llm.calls[2]["messages"][0]["content"]
+    assert "PathSanitizer" in llm.calls[2]["messages"][0]["content"]
 
 
 def test_retry_feedback_loop_trips_circuit_breaker_on_identical_compile_error(tmp_path: Path):

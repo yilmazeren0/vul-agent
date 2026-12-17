@@ -31,13 +31,16 @@ class NetworkConfig(BaseModel):
         verify = self.resolved_verify()
         if isinstance(verify, str):
             verify = ssl.create_default_context(cafile=verify)
+        is_loopback = any(h in base_url for h in ("127.0.0.1", "localhost", "[::1]"))
         kwargs: dict = {
             "base_url": base_url.rstrip("/"),
             "verify": verify,
             "timeout": self.timeout_seconds,
+            # Bypass ambient HTTP_PROXY/HTTPS_PROXY for local gateways (e.g. http://127.0.0.1:8317/v1)
+            "trust_env": not is_loopback,
         }
         proxy = self.https_proxy or self.http_proxy
-        if proxy:
+        if proxy and not is_loopback:
             kwargs["proxy"] = proxy
         return httpx.Client(**kwargs)
 
@@ -62,14 +65,43 @@ class AdapterEndpointsConfig(BaseModel):
 
 class LLMConfig(BaseModel):
     mode: Literal["openai_compatible", "record_replay", "rule_mock"] = "rule_mock"
-    base_url: str = "http://localhost:8000/v1"
-    api_key_env: str = "VUL_AGENT_LLM_API_KEY"
-    model: str = "qwen-3.8-27b"
+    base_url: str = "https://integrate.api.nvidia.com/v1"
+    base_url_env: str | None = None
+    api_key_env: str = "NVIDIA_API_KEY"
+    model: str = "deepseek-ai/deepseek-v4.1-flash"
+    model_env: str | None = None
+    reasoning_effort: str | None = None
+    reasoning_effort_env: str | None = None
     temperature: float = 0.0
-    max_tokens: int = 2048
+    top_p: float = 0.95
+    seed: int = 0
+    thinking: bool = False
+    max_tokens: int = 4096
     max_tool_calls: int = 3
     replay_file: str | None = None
     record_file: str | None = None
+
+    def resolved_base_url(self) -> str:
+        if self.base_url_env:
+            env_val = os.environ.get(self.base_url_env, "").strip()
+            if env_val.startswith(("http://", "https://")):
+                return env_val.rstrip("/")
+        return self.base_url.rstrip("/")
+
+    def resolved_model(self) -> str:
+        if self.model_env:
+            env_val = os.environ.get(self.model_env, "").strip()
+            if env_val:
+                return env_val
+        return self.model
+
+    def resolved_api_key(self) -> str:
+        return os.environ.get(self.api_key_env, "").strip() or os.environ.get("VUL_AGENT_LLM_API_KEY", "").strip()
+
+    def resolved_reasoning_effort(self) -> str | None:
+        env_raw = os.environ.get(self.reasoning_effort_env, "").strip().lower() if self.reasoning_effort_env else ""
+        raw = env_raw or (self.reasoning_effort or "").strip().lower()
+        return raw if raw in {"minimal", "low", "medium", "high"} else None
 
 
 class SASTConfig(BaseModel):
@@ -165,6 +197,24 @@ class OrgSecurityCatalog(BaseModel):
         return False
 
 
+def load_dotenv_file(path: Path = Path(".env"), override: bool = False) -> bool:
+    """Loads KEY=VALUE pairs from a local .env or .dev.vars file into os.environ."""
+    if not path.exists():
+        return False
+    for line in path.read_text(encoding="utf-8").splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#") or "=" not in stripped:
+            continue
+        key, val = stripped.split("=", 1)
+        key = key.strip()
+        val = val.strip().strip('"').strip("'")
+        if key and (override or key not in os.environ):
+            os.environ[key] = val
+    return True
+
+
 def load_config(path: Path) -> VulAgentConfig:
+    load_dotenv_file(Path(".env"))
+    load_dotenv_file(Path(".dev.vars"))
     raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
     return VulAgentConfig.model_validate(raw)

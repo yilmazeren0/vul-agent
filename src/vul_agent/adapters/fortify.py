@@ -90,20 +90,50 @@ class FortifyFPRStreamingAdapter(FortifyAdapter):
             raise FileNotFoundError(f"Fortify FPR archive not found: {fpr_path}")
 
         snippets: dict[str, str] = {}
+        node_pool: dict[str, dict[str, Any]] = {}
+        suppressed_ids: set[str] = set()
         raw_vulns: list[dict[str, Any]] = []
 
         with zipfile.ZipFile(fpr_path, "r") as zf:
+            names = zf.namelist()
+            # 1. Read Fortify audit.xml if present (real Fortify stores issue suppressions & audit tags here!)
+            audit_xml_name = next((n for n in names if n.endswith("audit.xml")), None)
+            if audit_xml_name:
+                with zf.open(audit_xml_name) as astream:
+                    for _, elem in ET.iterparse(astream, events=("end",)):
+                        if _local_tag(elem.tag) == "Issue":
+                            iid = elem.attrib.get("instanceId", "").strip()
+                            if iid and elem.attrib.get("suppressed", "").lower() == "true":
+                                suppressed_ids.add(iid)
+                            elem.clear()
+
+            # 2. Stream-parse audit.fvdl (Vulnerabilities, UnifiedNodePool, Snippets)
             fvdl_name = next(
-                (n for n in zf.namelist() if n.endswith("audit.fvdl") or n.endswith(".fvdl")),
+                (n for n in names if n.endswith("audit.fvdl") or n.endswith(".fvdl")),
                 None,
             )
             if not fvdl_name:
                 raise ValueError(f"No audit.fvdl found inside {fpr_path}")
 
             with zf.open(fvdl_name) as stream:
-                for event, elem in ET.iterparse(stream, events=("end",)):
+                in_node_pool = False
+                for event, elem in ET.iterparse(stream, events=("start", "end")):
                     tag = _local_tag(elem.tag)
-                    if tag == "Snippet":
+                    if event == "start":
+                        if tag == "UnifiedNodePool":
+                            in_node_pool = True
+                        continue
+
+                    if tag == "UnifiedNodePool":
+                        in_node_pool = False
+                        elem.clear()
+                    elif in_node_pool and tag == "Node":
+                        nid = elem.attrib.get("id", "")
+                        parsed_node = self._parse_node_elem(elem)
+                        if nid and parsed_node:
+                            node_pool[nid] = parsed_node
+                        elem.clear()
+                    elif tag == "Snippet":
                         sid = elem.attrib.get("id", "")
                         text_el = next((c for c in elem if _local_tag(c.tag) == "Text"), None)
                         if sid and text_el is not None and text_el.text:
@@ -117,15 +147,24 @@ class FortifyFPRStreamingAdapter(FortifyAdapter):
 
         findings: list[FortifyFinding] = []
         for item in raw_vulns:
-            if item["suppressed"]:
+            if item["suppressed"] or item["instance_id"] in suppressed_ids:
                 continue
             if item["severity"] not in self.include_severities:
                 continue
 
+            # Resolve both inline <Node> and <NodeRef id="..."/> entries from UnifiedNodePool
+            resolved_raw_nodes: list[dict[str, Any]] = []
+            for entry in item["trace_nodes"]:
+                if "node_ref" in entry:
+                    pooled = node_pool.get(entry["node_ref"])
+                    if pooled:
+                        resolved_raw_nodes.append(pooled)
+                else:
+                    resolved_raw_nodes.append(entry)
+
             trace_nodes: list[TaintNode] = []
-            raw_nodes = item["trace_nodes"]
-            total = len(raw_nodes)
-            for idx, node in enumerate(raw_nodes):
+            total = len(resolved_raw_nodes)
+            for idx, node in enumerate(resolved_raw_nodes):
                 if total == 1:
                     role = "SINK"
                 elif idx == 0:
@@ -164,6 +203,25 @@ class FortifyFPRStreamingAdapter(FortifyAdapter):
 
         return findings
 
+    @staticmethod
+    def _parse_node_elem(node_el: ET.Element) -> dict[str, Any] | None:
+        src_loc = next((c for c in node_el if _local_tag(c.tag) == "SourceLocation"), None)
+        action = next((c for c in node_el if _local_tag(c.tag) == "Action"), None)
+        if src_loc is None:
+            return None
+        path = src_loc.attrib.get("path", "")
+        line = int(src_loc.attrib.get("line", "0") or 0)
+        snippet_id = src_loc.attrib.get("snippet", "")
+        method = src_loc.attrib.get("method", "")
+        if not method and action is not None and action.text:
+            method = action.text.strip()
+        return {
+            "path": path,
+            "line": line,
+            "snippet_id": snippet_id,
+            "method_name": method,
+        }
+
     def _parse_vulnerability_elem(self, vuln_el: ET.Element) -> dict[str, Any] | None:
         category = ""
         subtype = ""
@@ -173,6 +231,8 @@ class FortifyFPRStreamingAdapter(FortifyAdapter):
         instance_sev = None
         suppressed = False
         sink_method = ""
+        fallback_file = ""
+        fallback_line = 0
         trace_nodes: list[dict[str, Any]] = []
 
         for child in vuln_el.iter():
@@ -193,24 +253,21 @@ class FortifyFPRStreamingAdapter(FortifyAdapter):
                 suppressed = child.text.strip().lower() == "true"
             elif tag == "Function" and not sink_method:
                 sink_method = child.attrib.get("name", "")
+            elif tag == "Def":
+                k = child.attrib.get("key", "")
+                v = child.attrib.get("value", "")
+                if k == "PrimaryLocation.file" and v and not fallback_file:
+                    fallback_file = v
+                elif k == "PrimaryLocation.line" and v.isdigit() and not fallback_line:
+                    fallback_line = int(v)
+            elif tag == "NodeRef":
+                ref_id = child.attrib.get("id", "")
+                if ref_id:
+                    trace_nodes.append({"node_ref": ref_id})
             elif tag == "Node":
-                src_loc = next((c for c in child if _local_tag(c.tag) == "SourceLocation"), None)
-                action = next((c for c in child if _local_tag(c.tag) == "Action"), None)
-                if src_loc is not None:
-                    path = src_loc.attrib.get("path", "")
-                    line = int(src_loc.attrib.get("line", "0") or 0)
-                    snippet_id = src_loc.attrib.get("snippet", "")
-                    method = src_loc.attrib.get("method", "")
-                    if not method and action is not None and action.text:
-                        method = action.text.strip()
-                    trace_nodes.append(
-                        {
-                            "path": path,
-                            "line": line,
-                            "snippet_id": snippet_id,
-                            "method_name": method,
-                        }
-                    )
+                parsed_node = self._parse_node_elem(child)
+                if parsed_node is not None:
+                    trace_nodes.append(parsed_node)
 
         full_category = f"{category}: {subtype}" if subtype else category
         severity = _map_fortify_severity(instance_sev or default_sev)
@@ -223,6 +280,8 @@ class FortifyFPRStreamingAdapter(FortifyAdapter):
             "severity": severity,
             "suppressed": suppressed,
             "sink_method": sink_method,
+            "fallback_file": fallback_file,
+            "fallback_line": fallback_line,
             "trace_nodes": trace_nodes,
         }
 

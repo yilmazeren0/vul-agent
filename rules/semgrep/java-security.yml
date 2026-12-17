@@ -133,3 +133,88 @@ rules:
       - pattern-not: log.info($MSG, com.acme.banking.security.LogSanitizer.cleanForLog(...));
       - pattern-not: log.info($MSG, LogSanitizer.cleanForLog(...));
       - pattern-not: log.info($MSG, $X.replaceAll(...));
+
+  - id: java-jdbc-statement-sqli
+    languages: [java]
+    severity: ERROR
+    message: "SQL Injection via Statement.executeQuery / execute with concatenated SQL string."
+    metadata:
+      cwe: "CWE-89"
+      fortify_category: "SQL Injection"
+    patterns:
+      - pattern-either:
+          - pattern: $STMT.executeQuery($SQL + $VAR)
+          - pattern: $STMT.executeQuery($SQL + $VAR + $TAIL)
+          - pattern: $STMT.execute($SQL + $VAR)
+          - pattern: $STMT.executeUpdate($SQL + $VAR)
+
+  - id: java-runtime-exec-cmd-injection
+    languages: [java]
+    severity: ERROR
+    message: "OS Command Injection via Runtime.getRuntime().exec with dynamic input."
+    metadata:
+      cwe: "CWE-78"
+      fortify_category: "Command Injection"
+    patterns:
+      - pattern-either:
+          - pattern: Runtime.getRuntime().exec($CMD)
+          - pattern: $RT.exec($CMD)
+      - pattern-not: Runtime.getRuntime().exec("...")
+
+  - id: java-url-openconnection-ssrf
+    languages: [java]
+    severity: ERROR
+    message: "Potential SSRF via URL.openConnection() / HttpURLConnection on dynamic URL."
+    metadata:
+      cwe: "CWE-918"
+      fortify_category: "Server-Side Request Forgery"
+    patterns:
+      - pattern: |
+          URL $U = new URL($INPUT);
+          ...
+          $U.openConnection();
+      - pattern-not-inside: |
+          ...
+          UrlAllowlistValidator.validateApprovedInternalHost(...)
+          ...
+
+  - id: java-unsafe-objectinputstream-deserialization
+    languages: [java]
+    severity: ERROR
+    message: "Unsafe Java Deserialization via ObjectInputStream.readObject()."
+    metadata:
+      cwe: "CWE-502"
+      fortify_category: "Unsafe Deserialization"
+    pattern: |
+      ObjectInputStream $OIS = new ObjectInputStream(...);
+      ...
+      $OIS.readObject();
+
+  - id: java-xxe-saxparserfactory
+    languages: [java]
+    severity: ERROR
+    message: "SAXParserFactory / SAXBuilder instantiated without disabling DTD / external entities."
+    metadata:
+      cwe: "CWE-611"
+      fortify_category: "XML External Entity Injection"
+    patterns:
+      - pattern-either:
+          - pattern: SAXParserFactory $F = SAXParserFactory.newInstance();
+          - pattern: SAXBuilder $B = new SAXBuilder();
+      - pattern-not-inside: |
+          $X.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true);
+          ...
+
+  - id: java-file-path-traversal-constructor
+    languages: [java]
+    severity: ERROR
+    message: "Potential Path Traversal: File constructed directly from dynamic input."
+    metadata:
+      cwe: "CWE-22"
+      fortify_category: "Path Manipulation"
+    patterns:
+      - pattern: new File($BASE + $USER)
+      - pattern-not-inside: |
+          ...
+          PathSanitizer.resolveUnderRoot(...)
+          ...
