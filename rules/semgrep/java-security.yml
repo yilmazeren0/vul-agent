@@ -85,13 +85,19 @@ rules:
           - pattern: Path $P = $BASE.resolve($USER);
           - pattern: Path $P = Paths.get($BASE, $USER);
       - pattern-not-inside: |
-          ...
-          PathSanitizer.resolveUnderRoot(...)
-          ...
+          $RET $M(...) {
+            ...
+            if (!$P.startsWith(...)) { ... }
+            ...
+          }
       - pattern-not-inside: |
-          ...
-          if (!$P.startsWith(...)) { ... }
-          ...
+          $RET $M(...) {
+            ...
+            $P = $BASE.resolve($USER).normalize();
+            ...
+            if (!$P.startsWith(...)) { ... }
+            ...
+          }
 
   - id: java-ssrf-resttemplate
     languages: [java]
@@ -114,3 +120,16 @@ rules:
       cwe: "CWE-78"
       fortify_category: "Command Injection"
     pattern: new ProcessBuilder("sh", "-c", $CMD + $ARG)
+
+  - id: java-log-injection
+    languages: [java]
+    severity: WARNING
+    message: "Potential Log Injection (CWE-117): untrusted parameter written directly to logger."
+    metadata:
+      cwe: "CWE-117"
+      fortify_category: "Log Forging"
+    patterns:
+      - pattern: log.info($MSG, $ARG);
+      - pattern-not: log.info($MSG, com.acme.banking.security.LogSanitizer.cleanForLog(...));
+      - pattern-not: log.info($MSG, LogSanitizer.cleanForLog(...));
+      - pattern-not: log.info($MSG, $X.replaceAll(...));
