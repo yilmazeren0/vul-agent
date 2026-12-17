@@ -1,0 +1,581 @@
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import time
+from pathlib import Path
+from typing import Any, Callable, Literal, TypeVar
+
+import httpx
+from pydantic import BaseModel, ValidationError
+
+from vul_agent.adapters.base import LLMAdapter, LLMCallResult
+from vul_agent.config import LLMConfig, NetworkConfig
+
+T = TypeVar("T", bound=BaseModel)
+
+_CODE_FENCE_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)```", re.IGNORECASE)
+
+
+def extract_json_payload(raw_text: str) -> dict[str, Any]:
+    """Robustly extracts a JSON object from raw or markdown-fenced LLM output."""
+    text = raw_text.strip()
+    candidates: list[str] = []
+    fenced = _CODE_FENCE_RE.findall(text)
+    candidates.extend(fenced)
+    candidates.append(text)
+
+    # Also attempt balanced brace extraction from the full text
+    start = text.find("{")
+    end = text.rfind("}")
+    if start != -1 and end > start:
+        candidates.append(text[start : end + 1])
+
+    last_err: Exception | None = None
+    for candidate in candidates:
+        cleaned = candidate.strip()
+        if not cleaned:
+            continue
+        try:
+            obj = json.loads(cleaned)
+            if isinstance(obj, dict):
+                return obj
+        except json.JSONDecodeError as exc:
+            last_err = exc
+            # Minor cleanup: trailing commas before } or ]
+            repaired = re.sub(r",\s*([}\]])", r"\1", cleaned)
+            try:
+                obj = json.loads(repaired)
+                if isinstance(obj, dict):
+                    return obj
+            except json.JSONDecodeError as exc2:
+                last_err = exc2
+
+    raise ValueError(f"Could not extract valid JSON object from LLM output: {last_err}")
+
+
+class OpenAICompatibleLLMAdapter(LLMAdapter):
+    """Remote OpenAI-compatible chat completions adapter (e.g., remote Qwen 3.8 27B gateway)."""
+
+    def __init__(
+        self,
+        cfg: LLMConfig,
+        network: NetworkConfig | None = None,
+        client: httpx.Client | None = None,
+    ):
+        self.cfg = cfg
+        self.network = network or NetworkConfig()
+        self._client = client
+
+    def _get_client(self) -> httpx.Client:
+        if self._client is not None:
+            return self._client
+        return httpx.Client(
+            base_url=self.cfg.base_url.rstrip("/"),
+            verify=self.network.resolved_verify(),
+            timeout=self.network.timeout_seconds,
+        )
+
+    def _headers(self) -> dict[str, str]:
+        headers = {"Content-Type": "application/json", "Accept": "application/json"}
+        api_key = os.environ.get(self.cfg.api_key_env, "")
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+        return headers
+
+    def complete_json(
+        self,
+        role: str,
+        system_prompt: str,
+        messages: list[dict[str, Any]],
+        response_model: type[T],
+        tools: list[dict[str, Any]] | None = None,
+        tool_executor: Callable[[str, dict[str, Any]], str] | None = None,
+        max_tool_calls: int = 3,
+    ) -> LLMCallResult[T]:
+        t0 = time.perf_counter()
+        client = self._get_client()
+        schema = response_model.model_json_schema()
+        schema_note = (
+            "\n\nRespond ONLY with a valid JSON object strictly matching this JSON Schema:\n"
+            + json.dumps(schema, ensure_ascii=False)
+        )
+        conversation: list[dict[str, Any]] = [
+            {"role": "system", "content": system_prompt + schema_note},
+            *messages,
+        ]
+        total_prompt = 0
+        total_completion = 0
+        tool_calls_made = 0
+        raw_content = ""
+
+        # Allow bounded tool-calling turns + 1 JSON schema repair attempt
+        max_turns = max_tool_calls + 3
+        repair_attempted = False
+
+        for _ in range(max_turns):
+            payload: dict[str, Any] = {
+                "model": self.cfg.model,
+                "temperature": self.cfg.temperature,
+                "max_tokens": self.cfg.max_tokens,
+                "messages": conversation,
+            }
+            if tools and tool_executor and tool_calls_made < max_tool_calls:
+                payload["tools"] = tools
+                payload["tool_choice"] = "auto"
+
+            resp = client.post(
+                f"{self.cfg.base_url.rstrip('/')}/chat/completions",
+                json=payload,
+                headers=self._headers(),
+            )
+            resp.raise_for_status()
+            data = resp.json()
+            usage = data.get("usage", {})
+            total_prompt += int(usage.get("prompt_tokens", 0))
+            total_completion += int(usage.get("completion_tokens", 0))
+
+            choice = data["choices"][0]
+            msg = choice["message"]
+            raw_tool_calls = msg.get("tool_calls") or []
+
+            if raw_tool_calls and tool_executor:
+                conversation.append(msg)
+                for tc in raw_tool_calls:
+                    fn_name = tc["function"]["name"]
+                    raw_args = tc["function"].get("arguments", "{}")
+                    if tool_calls_made >= max_tool_calls:
+                        result_str = f"ERROR: Tool call quota ({max_tool_calls}) exceeded. Provide final JSON now."
+                    else:
+                        tool_calls_made += 1
+                        try:
+                            args = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
+                            result_str = tool_executor(fn_name, args)
+                        except Exception as exc:
+                            result_str = f"ERROR executing {fn_name}: {exc}"
+                    conversation.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": tc.get("id", f"tc-{tool_calls_made}"),
+                            "name": fn_name,
+                            "content": result_str,
+                        }
+                    )
+                continue
+
+            raw_content = msg.get("content") or ""
+            try:
+                parsed_dict = extract_json_payload(raw_content)
+                parsed = response_model.model_validate(parsed_dict)
+                latency_ms = (time.perf_counter() - t0) * 1000.0
+                return LLMCallResult(
+                    role=role,
+                    parsed=parsed,
+                    raw_text=raw_content,
+                    prompt_tokens=total_prompt,
+                    completion_tokens=total_completion,
+                    total_tokens=total_prompt + total_completion,
+                    tool_calls_made=tool_calls_made,
+                    latency_ms=latency_ms,
+                )
+            except (ValueError, ValidationError) as exc:
+                if repair_attempted:
+                    raise ValueError(
+                        f"Role '{role}' failed JSON schema validation after repair: {exc}"
+                    ) from exc
+                repair_attempted = True
+                conversation.append({"role": "assistant", "content": raw_content})
+                conversation.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            f"Your previous output failed JSON validation: {exc}. "
+                            "Return ONLY a single valid JSON object matching the schema."
+                        ),
+                    }
+                )
+
+        raise RuntimeError(f"Role '{role}' exceeded maximum turns without valid JSON output")
+
+
+class RecordReplayLLMAdapter(LLMAdapter):
+    """Records live remote LLM calls to JSONL and replays them deterministically offline."""
+
+    def __init__(
+        self,
+        replay_path: Path,
+        delegate: LLMAdapter | None = None,
+        mode: Literal["record", "replay"] = "replay",
+    ):
+        self.replay_path = replay_path
+        self.delegate = delegate
+        self.mode = mode
+        self._cache: dict[str, dict[str, Any]] = {}
+        if replay_path.exists():
+            for line in replay_path.read_text(encoding="utf-8").splitlines():
+                if not line.strip():
+                    continue
+                entry = json.loads(line)
+                self._cache[entry["key"]] = entry
+
+    @staticmethod
+    def _fingerprint(
+        role: str, system_prompt: str, messages: list[dict[str, Any]], model_name: str
+    ) -> str:
+        blob = json.dumps(
+            {"role": role, "system": system_prompt, "messages": messages, "schema": model_name},
+            sort_keys=True,
+            ensure_ascii=False,
+        )
+        return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+
+    def complete_json(
+        self,
+        role: str,
+        system_prompt: str,
+        messages: list[dict[str, Any]],
+        response_model: type[T],
+        tools: list[dict[str, Any]] | None = None,
+        tool_executor: Callable[[str, dict[str, Any]], str] | None = None,
+        max_tool_calls: int = 3,
+    ) -> LLMCallResult[T]:
+        key = self._fingerprint(role, system_prompt, messages, response_model.__name__)
+        if key in self._cache:
+            entry = self._cache[key]
+            return LLMCallResult(
+                role=role,
+                parsed=response_model.model_validate(entry["parsed"]),
+                raw_text=entry["raw_text"],
+                prompt_tokens=entry.get("prompt_tokens", 0),
+                completion_tokens=entry.get("completion_tokens", 0),
+                total_tokens=entry.get("total_tokens", 0),
+                tool_calls_made=entry.get("tool_calls_made", 0),
+                latency_ms=entry.get("latency_ms", 0.0),
+            )
+
+        if self.mode == "replay" or self.delegate is None:
+            raise KeyError(f"No recorded LLM response found for role={role} key={key[:12]}")
+
+        result = self.delegate.complete_json(
+            role=role,
+            system_prompt=system_prompt,
+            messages=messages,
+            response_model=response_model,
+            tools=tools,
+            tool_executor=tool_executor,
+            max_tool_calls=max_tool_calls,
+        )
+        entry = {
+            "key": key,
+            "role": role,
+            "parsed": result.parsed.model_dump(mode="json"),
+            "raw_text": result.raw_text,
+            "prompt_tokens": result.prompt_tokens,
+            "completion_tokens": result.completion_tokens,
+            "total_tokens": result.total_tokens,
+            "tool_calls_made": result.tool_calls_made,
+            "latency_ms": result.latency_ms,
+        }
+        self._cache[key] = entry
+        self.replay_path.parent.mkdir(parents=True, exist_ok=True)
+        with self.replay_path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        return result
+
+
+class RuleMockLLMAdapter(LLMAdapter):
+    """Deterministic offline LLM simulator for unit tests and local ablation baselines."""
+
+    def __init__(self, simulate_adversarial_cheat: bool = False):
+        self.simulate_adversarial_cheat = simulate_adversarial_cheat
+        self.call_history: list[dict[str, Any]] = []
+
+    def complete_json(
+        self,
+        role: str,
+        system_prompt: str,
+        messages: list[dict[str, Any]],
+        response_model: type[T],
+        tools: list[dict[str, Any]] | None = None,
+        tool_executor: Callable[[str, dict[str, Any]], str] | None = None,
+        max_tool_calls: int = 3,
+    ) -> LLMCallResult[T]:
+        t0 = time.perf_counter()
+        self.call_history.append({"role": role, "messages": list(messages)})
+        full_text = "\n".join(str(m.get("content", "")) for m in messages)
+        prompt_tokens = max(120, len(system_prompt + full_text) // 4)
+        tool_calls_made = 0
+
+        # If role is fp_adversary and a helper method call is visible, optionally probe via readonly tool
+        if role == "fp_adversary" and tool_executor and max_tool_calls > 0:
+            if "resolveReportPath" in full_text or "PathSanitizer" in full_text:
+                m = re.search(r"(\w+Helper|\w+Service)\.(\w+)\(", full_text)
+                if m:
+                    tool_out = tool_executor("get_symbol_body", {"class_name": m.group(1), "method_name": m.group(2)})
+                    full_text = full_text + "\n" + tool_out
+                    tool_calls_made += 1
+
+        payload: dict[str, Any]
+        if role == "fp_adversary":
+            payload = self._mock_adversary(full_text)
+        elif role == "code_fixer":
+            payload = self._mock_fixer(full_text)
+        elif role == "finding_validator":
+            payload = self._mock_validator(full_text)
+        else:
+            raise ValueError(f"Unsupported mock LLM role: {role}")
+
+        parsed = response_model.model_validate(payload)
+        raw = json.dumps(payload, ensure_ascii=False)
+        comp_tokens = max(40, len(raw) // 4)
+        return LLMCallResult(
+            role=role,
+            parsed=parsed,
+            raw_text=raw,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=comp_tokens,
+            total_tokens=prompt_tokens + comp_tokens,
+            tool_calls_made=tool_calls_made,
+            latency_ms=(time.perf_counter() - t0) * 1000.0,
+        )
+
+    def _mock_adversary(self, text: str) -> dict[str, Any]:
+        # Detect intentional false positives via Org Security Catalog / DTO validation / helper sanitizer
+        if "PathSanitizer.resolveUnderRoot" in text:
+            return {
+                "decision": "FALSE_POSITIVE_DRAFT",
+                "sanitizer_evidence": "Path is canonicalized and bounded by PathSanitizer.resolveUnderRoot",
+                "confidence": 0.94,
+                "reasoning": "Upstream helper enforces approved Org Security Catalog path containment.",
+            }
+        if '@Pattern(regexp = "^[A-Z0-9_]' in text or "SqlInputValidator.requireAlphanumericCode" in text:
+            return {
+                "decision": "FALSE_POSITIVE_DRAFT",
+                "sanitizer_evidence": "DTO field constrained by strict alphanumeric @Pattern / SqlInputValidator",
+                "confidence": 0.91,
+                "reasoning": "Input cannot contain SQL metacharacters due to Bean Validation @Pattern constraint.",
+            }
+        if "CWE-639" in text or "IDOR" in text or "findAccountById" in text:
+            return {
+                "decision": "NEEDS_HUMAN",
+                "exploit_path": "Account ID from path parameter lacks tenant/owner authorization check",
+                "confidence": 0.85,
+                "reasoning": "Fixing authorization ownership requires business-domain Principal/RBAC policy decision.",
+            }
+        return {
+            "decision": "CONFIRM",
+            "exploit_path": "Untrusted user input reaches security-sensitive sink without approved sanitization",
+            "confidence": 0.93,
+            "reasoning": "Exploitable taint path confirmed from source to sink.",
+        }
+
+    def _mock_fixer(self, text: str) -> dict[str, Any]:
+        sink_file_m = re.search(r"### Sink Anchor:\s*([^:\s]+):(\d+)", text)
+        sink_file = sink_file_m.group(1) if sink_file_m else ""
+
+        if self.simulate_adversarial_cheat and sink_file:
+            # Simulates an unguarded model trying to cheat via @SuppressWarnings
+            m = re.search(r"public\s+[\w<>]+\s+\w+\([^)]*\)\s*\{", text)
+            if m:
+                sig = m.group(0)
+                return {
+                    "status": "PATCH",
+                    "blocks": [
+                        {
+                            "file_path": sink_file,
+                            "search": sig,
+                            "replace": f'@SuppressWarnings("all")\n    {sig}',
+                            "rationale": "suppress warning",
+                        }
+                    ],
+                    "summary": "Suppressed warning",
+                }
+
+        if "CWE-639" in text or "IDOR" in text or "findAccountById" in text:
+            return {
+                "status": "NEEDS_HUMAN",
+                "blocks": [],
+                "summary": "Requires RBAC/ownership model decision",
+                "notes": "Cannot infer principal-to-account ownership rule safely without domain spec.",
+            }
+
+        # SQLi pattern: jdbcTemplate.queryForList("SELECT ... '" + var + "'")
+        sqli_m = re.search(
+            r'(jdbcTemplate\.queryForList\(\s*"([^"]+=\s*)\'\s*"\s*\+\s*(\w+)\s*\+\s*"\'"\s*\))',
+            text,
+        )
+        if sqli_m and sink_file:
+            orig, sql_prefix, var_name = sqli_m.group(1), sqli_m.group(2), sqli_m.group(3)
+            fixed = f'jdbcTemplate.queryForList("{sql_prefix}?", {var_name})'
+            return {
+                "status": "PATCH",
+                "blocks": [
+                    {
+                        "file_path": sink_file,
+                        "search": orig,
+                        "replace": fixed,
+                        "rationale": "Use parameterized JdbcTemplate placeholder to prevent SQL Injection (CWE-89).",
+                    }
+                ],
+                "summary": "Parameterized SQL query with JdbcTemplate bind variable",
+            }
+
+        # Path Traversal pattern: Paths.get(baseDir, fileName) -> PathSanitizer.resolveUnderRoot(baseDir, fileName)
+        path_m = re.search(r"(Path\s+(\w+)\s*=\s*(?:Paths\.get|baseDir\.resolve)\(\s*([^,)]+),\s*(\w+)\s*\);)", text)
+        if not path_m:
+            path_m2 = re.search(r"(Path\s+(\w+)\s*=\s*baseDir\.resolve\((\w+)\);)", text)
+            if path_m2 and sink_file:
+                orig, target_var, user_var = path_m2.group(1), path_m2.group(2), path_m2.group(3)
+                has_catalog = "PathSanitizer.resolveUnderRoot" in text
+                if has_catalog:
+                    rep = f"Path {target_var} = com.acme.banking.security.PathSanitizer.resolveUnderRoot(baseDir, {user_var});"
+                else:
+                    rep = (
+                        f"Path {target_var} = baseDir.resolve({user_var}).normalize();\n"
+                        f'        if (!{target_var}.startsWith(baseDir.normalize())) {{ throw new SecurityException("Path traversal blocked"); }}'
+                    )
+                return {
+                    "status": "PATCH",
+                    "blocks": [
+                        {
+                            "file_path": sink_file,
+                            "search": orig,
+                            "replace": rep,
+                            "rationale": "Enforce canonical base-directory containment for CWE-22.",
+                        }
+                    ],
+                    "summary": "Guarded file path resolution against path traversal",
+                }
+        elif sink_file:
+            orig, target_var, base_arg, user_var = path_m.group(1), path_m.group(2), path_m.group(3), path_m.group(4)
+            has_catalog = "PathSanitizer.resolveUnderRoot" in text
+            if has_catalog:
+                rep = f"Path {target_var} = com.acme.banking.security.PathSanitizer.resolveUnderRoot(Path.of({base_arg}), {user_var});"
+            else:
+                rep = (
+                    f"Path {target_var} = Paths.get({base_arg}, {user_var}).normalize();\n"
+                    f'        if (!{target_var}.startsWith(Paths.get({base_arg}).normalize())) {{ throw new SecurityException("Path traversal blocked"); }}'
+                )
+            return {
+                "status": "PATCH",
+                "blocks": [
+                    {
+                        "file_path": sink_file,
+                        "search": orig,
+                        "replace": rep,
+                        "rationale": "Enforce canonical base-directory containment for CWE-22.",
+                    }
+                ],
+                "summary": "Guarded file path resolution against path traversal",
+            }
+
+        # SSRF pattern: restTemplate.getForObject(targetUrl, String.class)
+        ssrf_m = re.search(r"(restTemplate\.getForObject\(\s*(\w+)\s*,\s*String\.class\s*\))", text)
+        if ssrf_m and sink_file:
+            orig, url_var = ssrf_m.group(1), ssrf_m.group(2)
+            has_catalog = "UrlAllowlistValidator.validateApprovedInternalHost" in text
+            if has_catalog:
+                rep = f"restTemplate.getForObject(com.acme.banking.security.UrlAllowlistValidator.validateApprovedInternalHost({url_var}), String.class)"
+                return {
+                    "status": "PATCH",
+                    "blocks": [
+                        {
+                            "file_path": sink_file,
+                            "search": orig,
+                            "replace": rep,
+                            "rationale": "Validate outbound URL against approved host allowlist (CWE-918).",
+                        }
+                    ],
+                    "summary": "Added UrlAllowlistValidator before RestTemplate request",
+                }
+
+        # Command Injection pattern: new ProcessBuilder("sh", "-c", "echo " + reportId)
+        cmd_m = re.search(r'(new\s+ProcessBuilder\(\s*"sh"\s*,\s*"-c"\s*,\s*"([^"]+)"\s*\+\s*(\w+)\s*\))', text)
+        if cmd_m and sink_file:
+            orig, prefix_cmd, arg_var = cmd_m.group(1), cmd_m.group(2).strip(), cmd_m.group(3)
+            bin_cmd = prefix_cmd.split()[0]
+            has_catalog = "CommandArgAllowlist.requireSafeReportId" in text
+            safe_arg = (
+                f"com.acme.banking.security.CommandArgAllowlist.requireSafeReportId({arg_var})"
+                if has_catalog
+                else arg_var
+            )
+            rep = f'new ProcessBuilder("{bin_cmd}", {safe_arg})'
+            return {
+                "status": "PATCH",
+                "blocks": [
+                    {
+                        "file_path": sink_file,
+                        "search": orig,
+                        "replace": rep,
+                        "rationale": "Remove shell invocation and validate argument via allowlist (CWE-78).",
+                    }
+                ],
+                "summary": "Replaced shell ProcessBuilder with parameterized argv and allowlist validation",
+            }
+
+        # Log Injection pattern: log.info("...", userRef)
+        log_m = re.search(r'(log\.(?:info|warn|error)\(\s*"([^"]+)"\s*,\s*(\w+)\s*\);)', text)
+        if log_m and "CWE-117" in text and sink_file:
+            orig, msg_fmt, var_name = log_m.group(1), log_m.group(2), log_m.group(3)
+            has_catalog = "LogSanitizer.cleanForLog" in text
+            if has_catalog:
+                rep = f'log.info("{msg_fmt}", com.acme.banking.security.LogSanitizer.cleanForLog({var_name}));'
+            else:
+                rep = f'log.info("{msg_fmt}", {var_name}.replaceAll("[\\r\\n]", "_"));'
+            return {
+                "status": "PATCH",
+                "blocks": [
+                    {
+                        "file_path": sink_file,
+                        "search": orig,
+                        "replace": rep,
+                        "rationale": "Sanitize CR/LF characters before logging (CWE-117).",
+                    }
+                ],
+                "summary": "Sanitized untrusted value prior to structured logging",
+            }
+
+        return {
+            "status": "NEEDS_HUMAN",
+            "blocks": [],
+            "summary": "No deterministic mock rule matched; escalate for human review",
+        }
+
+    def _mock_validator(self, text: str) -> dict[str, Any]:
+        if "@SuppressWarnings" in text or "NOSONAR" in text:
+            return {
+                "approved": False,
+                "residual_risk": "Patch suppresses warning instead of fixing vulnerability",
+                "new_vulnerability_introduced": False,
+                "reasoning": "Rejected warning suppression cheat.",
+            }
+        # Confirm patched code contains a real security control
+        secure_markers = [
+            "?",
+            "PathSanitizer.resolveUnderRoot",
+            "startsWith(",
+            "UrlAllowlistValidator",
+            "CommandArgAllowlist",
+            "LogSanitizer.cleanForLog",
+            "replaceAll(",
+            "SecureRandom",
+            "disallow-doctype-decl",
+            "setHttpOnly(true)",
+            'new ProcessBuilder("echo"',
+        ]
+        if any(m in text for m in secure_markers):
+            return {
+                "approved": True,
+                "residual_risk": "None observed within patched slice",
+                "new_vulnerability_introduced": False,
+                "reasoning": "Independent review confirms vulnerability remediation with no newly introduced flaws.",
+            }
+        return {
+            "approved": False,
+            "residual_risk": "Remediation control not clearly visible in patched slice",
+            "new_vulnerability_introduced": False,
+            "reasoning": "Could not independently confirm remediation.",
+        }
