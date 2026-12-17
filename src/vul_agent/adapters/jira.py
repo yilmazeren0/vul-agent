@@ -44,15 +44,19 @@ class HttpJiraAdapter(JiraAdapter):
         self.token = token or os.environ.get(token_env, "")
         self.network = network or NetworkConfig()
         self._client = client
+        self._owned_client: httpx.Client | None = None
 
     def _get_client(self) -> httpx.Client:
         if self._client is not None:
             return self._client
-        return httpx.Client(
-            base_url=self.base_url,
-            verify=self.network.resolved_verify(),
-            timeout=self.network.timeout_seconds,
-        )
+        if self._owned_client is None:
+            self._owned_client = self.network.build_httpx_client(self.base_url)
+        return self._owned_client
+
+    def close(self) -> None:
+        if self._owned_client is not None:
+            self._owned_client.close()
+            self._owned_client = None
 
     def _headers(self) -> dict[str, str]:
         headers = {"Accept": "application/json", "Content-Type": "application/json"}

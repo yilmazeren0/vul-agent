@@ -20,38 +20,39 @@ _CODE_FENCE_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)```", re.IGNORECASE)
 
 
 def extract_json_payload(raw_text: str) -> dict[str, Any]:
-    """Robustly extracts a JSON object from raw or markdown-fenced LLM output."""
+    """Robustly extracts a JSON object from raw, prose-wrapped, or markdown-fenced LLM output."""
     text = raw_text.strip()
+    decoder = json.JSONDecoder(strict=False)
     candidates: list[str] = []
     fenced = _CODE_FENCE_RE.findall(text)
     candidates.extend(fenced)
     candidates.append(text)
-
-    # Also attempt balanced brace extraction from the full text
-    start = text.find("{")
-    end = text.rfind("}")
-    if start != -1 and end > start:
-        candidates.append(text[start : end + 1])
 
     last_err: Exception | None = None
     for candidate in candidates:
         cleaned = candidate.strip()
         if not cleaned:
             continue
-        try:
-            obj = json.loads(cleaned)
-            if isinstance(obj, dict):
-                return obj
-        except json.JSONDecodeError as exc:
-            last_err = exc
-            # Minor cleanup: trailing commas before } or ]
-            repaired = re.sub(r",\s*([}\]])", r"\1", cleaned)
+        for attempt_text in (cleaned, re.sub(r",\s*([}\]])", r"\1", cleaned)):
             try:
-                obj = json.loads(repaired)
+                obj = json.loads(attempt_text, strict=False)
                 if isinstance(obj, dict):
                     return obj
-            except json.JSONDecodeError as exc2:
-                last_err = exc2
+            except json.JSONDecodeError as exc:
+                last_err = exc
+            # Scan every '{' position via raw_decode so Java braces in preceding prose don't break parsing
+            pos = 0
+            while True:
+                idx = attempt_text.find("{", pos)
+                if idx == -1:
+                    break
+                try:
+                    obj, _ = decoder.raw_decode(attempt_text, idx)
+                    if isinstance(obj, dict):
+                        return obj
+                except json.JSONDecodeError as exc:
+                    last_err = exc
+                pos = idx + 1
 
     raise ValueError(f"Could not extract valid JSON object from LLM output: {last_err}")
 
@@ -68,15 +69,19 @@ class OpenAICompatibleLLMAdapter(LLMAdapter):
         self.cfg = cfg
         self.network = network or NetworkConfig()
         self._client = client
+        self._owned_client: httpx.Client | None = None
 
     def _get_client(self) -> httpx.Client:
         if self._client is not None:
             return self._client
-        return httpx.Client(
-            base_url=self.cfg.base_url.rstrip("/"),
-            verify=self.network.resolved_verify(),
-            timeout=self.network.timeout_seconds,
-        )
+        if self._owned_client is None:
+            self._owned_client = self.network.build_httpx_client(self.cfg.base_url)
+        return self._owned_client
+
+    def close(self) -> None:
+        if self._owned_client is not None:
+            self._owned_client.close()
+            self._owned_client = None
 
     def _headers(self) -> dict[str, str]:
         headers = {"Content-Type": "application/json", "Accept": "application/json"}

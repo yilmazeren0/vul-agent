@@ -4,6 +4,7 @@ import hashlib
 import re
 from typing import Callable, Literal
 
+import httpx
 from pydantic import BaseModel, Field
 
 from vul_agent.adapters.base import LLMAdapter
@@ -96,14 +97,13 @@ class MultiRoleLLMOrchestrator:
             stats["tool_calls"] += res.tool_calls_made
             stats["latency_ms"] += res.latency_ms
 
-        tools = (
-            ReadOnlyCodeToolkit.openai_tool_schemas()
-            if (toolkit is not None and flags.enable_readonly_tools)
-            else None
-        )
-        tool_exec = (
-            toolkit.execute if (toolkit is not None and flags.enable_readonly_tools) else None
-        )
+        def _fresh_toolkit() -> tuple[list[dict] | None, Callable | None]:
+            if toolkit is None or not flags.enable_readonly_tools:
+                return None, None
+            # Each isolated role gets its own independent tool call quota!
+            role_tk = ReadOnlyCodeToolkit(repo_path=toolkit.repo_path, max_calls=toolkit.max_calls)
+            return ReadOnlyCodeToolkit.openai_tool_schemas(), role_tk.execute
+
         rendered_context = context_slice.render_prompt()
         finding_header = (
             f"Finding ID: {work_order.id}\n"
@@ -114,15 +114,23 @@ class MultiRoleLLMOrchestrator:
         # --- ISOLATED SESSION 1: fp_adversary ---
         adversary_verdict: AdversaryVerdict | None = None
         if flags.enable_fp_adversary:
-            adv_res = self.llm.complete_json(
-                role="fp_adversary",
-                system_prompt=FP_ADVERSARY_SYSTEM_PROMPT,
-                messages=[{"role": "user", "content": finding_header + rendered_context}],
-                response_model=AdversaryVerdict,
-                tools=tools,
-                tool_executor=tool_exec,
-                max_tool_calls=self.max_tool_calls,
-            )
+            adv_tools, adv_exec = _fresh_toolkit()
+            try:
+                adv_res = self.llm.complete_json(
+                    role="fp_adversary",
+                    system_prompt=FP_ADVERSARY_SYSTEM_PROMPT,
+                    messages=[{"role": "user", "content": finding_header + rendered_context}],
+                    response_model=AdversaryVerdict,
+                    tools=adv_tools,
+                    tool_executor=adv_exec,
+                    max_tool_calls=self.max_tool_calls,
+                )
+            except (ValueError, RuntimeError, httpx.HTTPError) as exc:
+                return LLMOrchestrationResult(
+                    outcome="NEEDS_HUMAN",
+                    notes=f"LLM error during fp_adversary: {exc}",
+                    **stats,
+                )
             _record(adv_res)
             adversary_verdict = adv_res.parsed
 
@@ -157,18 +165,29 @@ class MultiRoleLLMOrchestrator:
         last_err_fp: str | None = None
         consecutive_same_err = 0
         retry_count = 0
+        fix_tools, fix_exec = _fresh_toolkit()
 
         for attempt in range(1, self.max_fix_retries + 1):
             retry_count = attempt
-            fix_res = self.llm.complete_json(
-                role="code_fixer",
-                system_prompt=CODE_FIXER_SYSTEM_PROMPT,
-                messages=list(fixer_messages),
-                response_model=FixProposal,
-                tools=tools,
-                tool_executor=tool_exec,
-                max_tool_calls=self.max_tool_calls,
-            )
+            try:
+                fix_res = self.llm.complete_json(
+                    role="code_fixer",
+                    system_prompt=CODE_FIXER_SYSTEM_PROMPT,
+                    messages=list(fixer_messages),
+                    response_model=FixProposal,
+                    tools=fix_tools,
+                    tool_executor=fix_exec,
+                    max_tool_calls=self.max_tool_calls,
+                )
+            except (ValueError, RuntimeError, httpx.HTTPError) as exc:
+                return LLMOrchestrationResult(
+                    outcome="NEEDS_HUMAN",
+                    adversary_verdict=adversary_verdict,
+                    fix_proposal=last_proposal,
+                    retry_count=retry_count,
+                    notes=f"LLM error during code_fixer attempt {attempt}: {exc}",
+                    **stats,
+                )
             _record(fix_res)
             last_proposal = fix_res.parsed
 
@@ -249,15 +268,25 @@ class MultiRoleLLMOrchestrator:
             f"### AFTER (Patched Code Slice)\n```java\n{last_verify.patched_slice_code}\n```\n\n"
             "Independently confirm whether the vulnerability is closed without introducing new flaws."
         )
-        val_res = self.llm.complete_json(
-            role="finding_validator",
-            system_prompt=FINDING_VALIDATOR_SYSTEM_PROMPT,
-            messages=[{"role": "user", "content": validator_prompt}],
-            response_model=ValidatorVerdict,
-            tools=None,
-            tool_executor=None,
-            max_tool_calls=0,
-        )
+        try:
+            val_res = self.llm.complete_json(
+                role="finding_validator",
+                system_prompt=FINDING_VALIDATOR_SYSTEM_PROMPT,
+                messages=[{"role": "user", "content": validator_prompt}],
+                response_model=ValidatorVerdict,
+                tools=None,
+                tool_executor=None,
+                max_tool_calls=0,
+            )
+        except (ValueError, RuntimeError, httpx.HTTPError) as exc:
+            return LLMOrchestrationResult(
+                outcome="NEEDS_HUMAN",
+                adversary_verdict=adversary_verdict,
+                fix_proposal=last_proposal,
+                retry_count=retry_count,
+                notes=f"LLM error during finding_validator: {exc}",
+                **stats,
+            )
         _record(val_res)
         val_verdict = val_res.parsed
 

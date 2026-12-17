@@ -168,14 +168,22 @@ class DeterministicFixerRegistry:
         else:  # TransformerFactory
             if "ACCESS_EXTERNAL_DTD" in window_after:
                 return source, [], "TransformerFactory already hardened"
-            source = _ensure_import(source, "javax.xml.XMLConstants")
             replacement = (
                 line_text
                 + f'\n{indent}{var}.setAttribute(XMLConstants.ACCESS_EXTERNAL_DTD, "");'
                 + f'\n{indent}{var}.setAttribute(XMLConstants.ACCESS_EXTERNAL_STYLESHEET, "");'
             )
+            updated = source[: match.start()] + replacement + source[match.end() :]
+            updated = _ensure_import(updated, "javax.xml.XMLConstants")
+            block = SearchReplaceBlock(
+                file_path=rel_file,
+                search=line_text,
+                replace=replacement,
+                rationale="Disable DTD and external entity processing (CWE-611 XXE)",
+            )
+            return updated, [block], f"Hardened {kind.upper()} XML parser against XXE (CWE-611)"
 
-        updated = source.replace(line_text, replacement, 1)
+        updated = source[: match.start()] + replacement + source[match.end() :]
         block = SearchReplaceBlock(
             file_path=rel_file,
             search=line_text,
@@ -188,7 +196,7 @@ class DeterministicFixerRegistry:
         self, source: str, rel_file: str, sink_line: int | None
     ) -> tuple[str, list[SearchReplaceBlock], str]:
         pat = re.compile(
-            r"^(?P<indent>[ \t]*)(?P<mods>(?:private|public|protected|static|final|\s)*)"
+            r"(?P<prefix>(?:^|[;{]\s*)[ \t]*)(?P<mods>(?:(?:private|public|protected|static|final)\s+)*)"
             r"(?:java\.util\.)?Random\s+(?P<var>\w+)\s*=\s*new\s+(?:java\.util\.)?Random\([^)]*\)\s*;",
             re.MULTILINE,
         )
@@ -198,12 +206,12 @@ class DeterministicFixerRegistry:
             return source, [], "No java.util.Random instantiation matched"
 
         old_line = match.group(0)
-        indent = match.group("indent")
+        prefix = match.group("prefix")
         mods = match.group("mods")
         var = match.group("var")
-        new_line = f"{indent}{mods}SecureRandom {var} = new SecureRandom();"
+        new_line = f"{prefix}{mods}SecureRandom {var} = new SecureRandom();"
 
-        updated = source.replace(old_line, new_line, 1)
+        updated = source[: match.start()] + new_line + source[match.end() :]
         updated = _ensure_import(updated, "java.security.SecureRandom")
         # Remove unused java.util.Random import if no longer referenced
         if re.search(r"\bRandom\b", re.sub(r"import\s+java\.util\.Random\s*;", "", updated)) is None:
@@ -244,7 +252,7 @@ class DeterministicFixerRegistry:
             return source, [], "Cookie flags already set"
 
         new_snippet = "\n".join([*additions, old_line])
-        updated = source.replace(old_line, new_snippet, 1)
+        updated = source[: match.start()] + new_snippet + source[match.end() :]
         block = SearchReplaceBlock(
             file_path=rel_file,
             search=old_line,

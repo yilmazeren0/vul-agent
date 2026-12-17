@@ -73,6 +73,17 @@ class OpenRewriteEngine:
                         }
                     }
                 )
+            elif change.action == "override_dependency_management":
+                recipe_list.append(
+                    {
+                        "org.openrewrite.maven.AddManagedDependency": {
+                            "groupId": change.group_id,
+                            "artifactId": change.artifact_id,
+                            "version": change.new_version,
+                            "onlyIfUsing": f"{change.group_id}:{change.artifact_id}",
+                        }
+                    }
+                )
             elif change.action == "upgrade_property" and change.property_name:
                 recipe_list.append(
                     {
@@ -115,8 +126,19 @@ class OpenRewriteEngine:
 
         recipe_yaml = self.generate_rewrite_yaml(plan)
 
-        if prefer_maven_plugin and shutil.which(self.maven_cmd):
+        all_changes = [*plan.changes, *plan.pinned_cleanups]
+        has_property_pin_cleanup = any(
+            c.action == "remove_version_pin" and c.property_name for c in all_changes
+        )
+
+        if prefer_maven_plugin and shutil.which(self.maven_cmd) and not has_property_pin_cleanup:
             recipe_file = repo_path / "rewrite.yml"
+            target_poms = sorted({c.pom_path for c in all_changes})
+            before_snapshots = {
+                p: (repo_path / p).read_bytes()
+                for p in target_poms
+                if (repo_path / p).exists()
+            }
             try:
                 recipe_file.write_text(recipe_yaml, encoding="utf-8")
                 recipe_name = f"com.acme.vulagent.Remediate_{plan.work_order_id.replace(',', '_').replace('-', '_')}"
@@ -134,11 +156,16 @@ class OpenRewriteEngine:
                     timeout=timeout_seconds,
                     check=False,
                 )
-                if proc.returncode == 0:
+                changed_by_plugin = [
+                    p
+                    for p, old_bytes in before_snapshots.items()
+                    if (repo_path / p).exists() and (repo_path / p).read_bytes() != old_bytes
+                ]
+                if proc.returncode == 0 and changed_by_plugin:
                     return ApplyResult(
                         applied=True,
                         engine="openrewrite_maven_plugin",
-                        modified_files=sorted({c.pom_path for c in [*plan.changes, *plan.pinned_cleanups]}),
+                        modified_files=changed_by_plugin,
                         rewrite_recipe_yaml=recipe_yaml,
                     )
             except subprocess.TimeoutExpired:
@@ -149,7 +176,7 @@ class OpenRewriteEngine:
 
         # Deterministic offline XML AST application (exact parity with generated recipe)
         modified: set[str] = set()
-        for change in [*plan.changes, *plan.pinned_cleanups]:
+        for change in all_changes:
             pom_file = repo_path / change.pom_path
             if not pom_file.exists():
                 return ApplyResult(
@@ -168,7 +195,18 @@ class OpenRewriteEngine:
             rewrite_recipe_yaml=recipe_yaml,
         )
 
+    @staticmethod
+    def _detect_indent_unit(pom_file: Path) -> str:
+        raw = pom_file.read_text(encoding="utf-8", errors="ignore")
+        for line in raw.splitlines():
+            stripped = line.lstrip(" ")
+            spaces = len(line) - len(stripped)
+            if spaces >= 2 and stripped.startswith("<"):
+                return "    " if spaces >= 4 else "  "
+        return "  "
+
     def _apply_change_xml(self, pom_file: Path, change: PomChange) -> None:
+        indent_unit = self._detect_indent_unit(pom_file)
         parser = etree.XMLParser(remove_blank_text=False)
         tree = etree.parse(str(pom_file), parser)
         root = tree.getroot()
@@ -237,7 +275,7 @@ class OpenRewriteEngine:
                             if ver_el is not None:
                                 dep.remove(ver_el)
 
-        etree.indent(tree, space="  ")
+        etree.indent(tree, space=indent_unit)
         tree.write(str(pom_file), encoding="UTF-8", xml_declaration=True)
 
     def _upsert_dep_mgmt(self, root: etree._Element, ns: str | None, change: PomChange) -> None:

@@ -65,6 +65,29 @@ def _count_diff_lines(diff_text: str) -> int:
     return count
 
 
+def _infer_project_base_packages(repo_path: Path) -> list[str]:
+    """Infers repository Java base packages so DiffAuditor allows internal imports on any repo."""
+    pkgs: set[str] = {"com.acme."}
+    import re
+
+    pkg_re = re.compile(r"^\s*package\s+([A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)?)", re.MULTILINE)
+    count = 0
+    for jf in repo_path.rglob("*.java"):
+        try:
+            rel = jf.relative_to(repo_path).parts
+        except ValueError:
+            continue
+        if "target" in rel or ".worktrees" in rel:
+            continue
+        m = pkg_re.search(jf.read_text(encoding="utf-8", errors="ignore")[:500])
+        if m:
+            pkgs.add(m.group(1) + ".")
+        count += 1
+        if count >= 40:
+            break
+    return sorted(pkgs)
+
+
 class RemediationPipeline:
     """End-to-end 6-layer hybrid SCA + SAST security vulnerability remediation pipeline."""
 
@@ -165,37 +188,63 @@ class RemediationPipeline:
         if active_sca:
             plans = self.sca_planner.plan(active_sca, repo_path)
             wo_map = {w.id: w for w in active_sca}
-            for plan in plans:
-                first_id = plan.work_order_id.split(",")[0]
-                wo = wo_map.get(first_id, active_sca[0])
-                outcome = self._execute_sca_plan(wo, plan, repo_path)
-                outcomes.append(outcome)
-                for wid in plan.work_order_id.split(","):
-                    if wid in wo_map:
+            completed_wids: set[str] = set()
+            try:
+                for plan in plans:
+                    first_id = plan.work_order_id.split(",")[0]
+                    wo = wo_map.get(first_id, active_sca[0])
+                    outcome = self._execute_sca_plan(wo, plan, repo_path)
+                    outcomes.append(outcome)
+                    for wid in plan.work_order_id.split(","):
+                        if wid in wo_map:
+                            completed_wids.add(wid)
+                            self.db.record_run_result(
+                                repo_id,
+                                wo_map[wid].finding_key(),
+                                wid,
+                                "COMPLETED",
+                                outcome.artifact.tier.value,
+                                {"strategy": plan.strategy.value},
+                            )
+            except Exception as exc:
+                for wid, w in wo_map.items():
+                    if wid not in completed_wids:
                         self.db.record_run_result(
                             repo_id,
-                            wo_map[wid].finding_key(),
+                            w.finding_key(),
                             wid,
-                            "COMPLETED",
-                            outcome.artifact.tier.value,
-                            {"strategy": plan.strategy.value},
+                            "FAILED",
+                            "TIER_3",
+                            {"error": str(exc)},
                         )
+                raise
 
         # --- Process SAST Orders ---
         for wo in sast_orders:
             if not force and not self.db.acquire_run_lock(repo_id, wo.finding_key(), wo.id):
                 skipped += 1
                 continue
-            outcome = self._execute_sast_order(wo, repo_path)
-            outcomes.append(outcome)
-            self.db.record_run_result(
-                repo_id,
-                wo.finding_key(),
-                wo.id,
-                "COMPLETED",
-                outcome.artifact.tier.value,
-                {"route": outcome.route},
-            )
+            try:
+                outcome = self._execute_sast_order(wo, repo_path)
+                outcomes.append(outcome)
+                self.db.record_run_result(
+                    repo_id,
+                    wo.finding_key(),
+                    wo.id,
+                    "COMPLETED",
+                    outcome.artifact.tier.value,
+                    {"route": outcome.route},
+                )
+            except Exception as exc:
+                self.db.record_run_result(
+                    repo_id,
+                    wo.finding_key(),
+                    wo.id,
+                    "FAILED",
+                    "TIER_3",
+                    {"error": str(exc)},
+                )
+                raise
 
         return PipelineRunResult(
             repo_id=repo_id,
@@ -227,11 +276,21 @@ class RemediationPipeline:
             )
 
         verification = VerificationResult()
-        with self.sandbox.isolated_worktree(repo_path, f"sec/sca-{wo.id}") as wt:
+        branch_name = f"sec/fix-{wo.id}"
+        base_pkgs = _infer_project_base_packages(repo_path)
+        committed_sha = ""
+
+        with self.sandbox.isolated_worktree(repo_path, branch_name) as wt:
             env = self.sandbox.build_env()
             before_enforcer = ""
+            before_jars: dict[str, Path] = {}
             if not self.skip_maven_build and self.config.ablation.enable_delta_compat and (wt / "pom.xml").exists():
-                before_enforcer = self.delta_compat.run_enforcer(wt, env=env)
+                before_enforcer = self.delta_compat.run_enforcer(
+                    wt, env=env, offline=self.config.verification.maven_offline
+                )
+                before_jars = self.delta_compat.resolve_classpath_jars(
+                    wt, env=env, offline=self.config.verification.maven_offline
+                )
 
             apply_res = self.openrewrite.apply_plan(
                 plan,
@@ -257,17 +316,45 @@ class RemediationPipeline:
                     verification.test_ok = mvn_res.ok
                     verification.failure_summary = mvn_res.error_summary
                     if self.config.ablation.enable_delta_compat:
-                        after_enforcer = self.delta_compat.run_enforcer(wt, env=env)
+                        after_enforcer = self.delta_compat.run_enforcer(
+                            wt, env=env, offline=self.config.verification.maven_offline
+                        )
                         verification.enforcer_delta = self.delta_compat.compute_enforcer_delta(
                             before_enforcer, after_enforcer
                         )
+                        if before_jars:
+                            after_jars = self.delta_compat.resolve_classpath_jars(
+                                wt, env=env, offline=self.config.verification.maven_offline
+                            )
+                            verification.japicmp_delta = self.delta_compat.compare_classpath_jars(
+                                before_jars, after_jars, env=env
+                            )
 
                 if self.config.ablation.enable_diff_auditor:
                     verification.diff_audit_violations = self.diff_auditor.audit(
                         repo_path=wt,
+                        base_repo_path=repo_path,
                         diff_text=diff_text,
                         catalog=self.catalog,
+                        project_base_packages=base_pkgs,
                     )
+
+            preview = self.delivery_builder.build(
+                work_order=wo,
+                repo_path=repo_path,
+                verification=verification,
+                is_deterministic=True,
+                validator_approved=True,
+                sca_plan=plan,
+                summary=plan.rationale,
+            )
+            if preview.tier.value in {"TIER_1", "TIER_2"} and diff_text.strip():
+                committed_sha = self.git_adapter.commit_changes(
+                    wt, f"sec({wo.id}): remediate SCA ({plan.strategy.value})"
+                )
+
+        if not committed_sha:
+            self.git_adapter.delete_branch(repo_path, branch_name)
 
         artifact = self.delivery_builder.build(
             work_order=wo,
@@ -277,9 +364,11 @@ class RemediationPipeline:
             validator_approved=True,
             sca_plan=plan,
             summary=plan.rationale,
-            metrics={"latency_ms": (time.perf_counter() - t0) * 1000.0},
+            metrics={"latency_ms": (time.perf_counter() - t0) * 1000.0, "commit_sha": committed_sha},
         )
-        d_path = self.git_adapter.publish_delivery(repo_path, artifact, Path(self.config.output_dir))
+        d_path = self.git_adapter.publish_delivery(
+            repo_path, artifact, Path(self.config.output_dir), diff_text=verification.diff_text
+        )
         return WorkOrderOutcome(
             work_order=wo,
             artifact=artifact,
@@ -294,11 +383,14 @@ class RemediationPipeline:
         t0 = time.perf_counter()
         decision = self.sast_router.route(wo)
         rules_path = Path(self.config.sast.semgrep_rules_path)
+        branch_name = f"sec/fix-{wo.id}"
+        base_pkgs = _infer_project_base_packages(repo_path)
 
         if decision.kind == RouteKind.DETERMINISTIC:
             verification = VerificationResult()
             summary = ""
-            with self.sandbox.isolated_worktree(repo_path, f"sec/sast-{wo.id}") as wt:
+            committed_sha = ""
+            with self.sandbox.isolated_worktree(repo_path, branch_name) as wt:
                 det_res = self.det_fixers.apply(wo, wt)
                 summary = det_res.summary
                 diff_text = self.git_adapter.diff_worktree(wt)
@@ -330,9 +422,27 @@ class RemediationPipeline:
                     if self.config.ablation.enable_diff_auditor:
                         verification.diff_audit_violations = self.diff_auditor.audit(
                             repo_path=wt,
+                            base_repo_path=repo_path,
                             diff_text=diff_text,
                             catalog=self.catalog,
+                            project_base_packages=base_pkgs,
                         )
+
+                preview = self.delivery_builder.build(
+                    work_order=wo,
+                    repo_path=repo_path,
+                    verification=verification,
+                    is_deterministic=True,
+                    validator_approved=True,
+                    summary=summary,
+                )
+                if preview.tier.value in {"TIER_1", "TIER_2"} and diff_text.strip():
+                    committed_sha = self.git_adapter.commit_changes(
+                        wt, f"sec({wo.id}): deterministic fix ({wo.cwe_id or wo.category})"
+                    )
+
+            if not committed_sha:
+                self.git_adapter.delete_branch(repo_path, branch_name)
 
             artifact = self.delivery_builder.build(
                 work_order=wo,
@@ -341,9 +451,11 @@ class RemediationPipeline:
                 is_deterministic=True,
                 validator_approved=True,
                 summary=summary,
-                metrics={"latency_ms": (time.perf_counter() - t0) * 1000.0, "total_tokens": 0},
+                metrics={"latency_ms": (time.perf_counter() - t0) * 1000.0, "total_tokens": 0, "commit_sha": committed_sha},
             )
-            d_path = self.git_adapter.publish_delivery(repo_path, artifact, Path(self.config.output_dir))
+            d_path = self.git_adapter.publish_delivery(
+                repo_path, artifact, Path(self.config.output_dir), diff_text=verification.diff_text
+            )
             return WorkOrderOutcome(
                 work_order=wo,
                 artifact=artifact,
@@ -379,8 +491,9 @@ class RemediationPipeline:
 
         verification = VerificationResult()
         llm_res: LLMOrchestrationResult | None = None
+        committed_sha = ""
 
-        with self.sandbox.isolated_worktree(repo_path, f"sec/sast-{wo.id}") as wt:
+        with self.sandbox.isolated_worktree(repo_path, branch_name) as wt:
             toolkit = ReadOnlyCodeToolkit(wt, max_calls=self.config.llm.max_tool_calls)
 
             def verify_cb(proposal: FixProposal, attempt: int) -> VerifyStepOutput:
@@ -405,9 +518,11 @@ class RemediationPipeline:
                 if self.config.ablation.enable_diff_auditor:
                     violations = self.diff_auditor.audit(
                         repo_path=wt,
+                        base_repo_path=repo_path,
                         diff_text=diff_text,
                         allowed_edit_ranges=ctx.allowed_edit_ranges if not ctx.full_file_mode else None,
                         catalog=self.catalog,
+                        project_base_packages=base_pkgs,
                     )
                     verification.diff_audit_violations = violations
                     if verification.diff_audit_blocked:
@@ -461,6 +576,22 @@ class RemediationPipeline:
             verification.retry_count = llm_res.retry_count
             verification.circuit_breaker_tripped = llm_res.circuit_breaker_tripped
 
+            if llm_res.outcome in {"PATCHED_VALIDATED", "PATCHED_UNVALIDATED"}:
+                preview = self.delivery_builder.build(
+                    work_order=wo,
+                    repo_path=repo_path,
+                    verification=verification,
+                    is_deterministic=False,
+                    validator_approved=True,
+                )
+                if preview.tier.value in {"TIER_1", "TIER_2"} and verification.diff_text.strip():
+                    committed_sha = self.git_adapter.commit_changes(
+                        wt, f"sec({wo.id}): remediate {wo.cwe_id or wo.category}"
+                    )
+
+        if not committed_sha:
+            self.git_adapter.delete_branch(repo_path, branch_name)
+
         metrics = {
             "latency_ms": (time.perf_counter() - t0) * 1000.0,
             "llm_calls": llm_res.llm_calls,
@@ -469,6 +600,7 @@ class RemediationPipeline:
             "context_tokens": ctx.token_count,
             "line_drift": ctx.line_drift,
             "retry_count": llm_res.retry_count,
+            "commit_sha": committed_sha,
         }
 
         if llm_res.outcome == "FALSE_POSITIVE_DRAFT":
@@ -503,7 +635,9 @@ class RemediationPipeline:
                 metrics=metrics,
             )
 
-        d_path = self.git_adapter.publish_delivery(repo_path, artifact, Path(self.config.output_dir))
+        d_path = self.git_adapter.publish_delivery(
+            repo_path, artifact, Path(self.config.output_dir), diff_text=verification.diff_text
+        )
         return WorkOrderOutcome(
             work_order=wo,
             artifact=artifact,

@@ -77,7 +77,18 @@ def run(
     elif fortify_fpr and fortify_fpr.exists():
         fortify_findings = FortifyFPRStreamingAdapter().fetch_findings(fortify_fpr)
 
-    pipeline = RemediationPipeline(config=cfg, llm=_build_llm(cfg), nexus=nexus)
+    from vul_agent.sca.osv_runner import OfflineAdvisoryDB, OSVScannerRunner
+
+    advisory_db = OfflineAdvisoryDB()
+    osv_runner = OSVScannerRunner(osv_cmd=cfg.verification.osv_scanner_cmd)
+    if osv_runner.is_available() and (repo_path / "pom.xml").exists():
+        advisory_db = osv_runner.to_advisory_db(
+            osv_runner.scan_repo(repo_path, offline=cfg.verification.maven_offline)
+        )
+
+    pipeline = RemediationPipeline(
+        config=cfg, llm=_build_llm(cfg), nexus=nexus, advisory_db=advisory_db
+    )
     result = pipeline.run(
         repo_id=repo_id,
         repo_path=repo_path,

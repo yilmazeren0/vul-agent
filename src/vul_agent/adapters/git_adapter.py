@@ -93,13 +93,26 @@ class LocalGitWorktreeAdapter(GitAdapter):
         )
         return rev.stdout.strip()
 
+    def delete_branch(self, repo_path: Path, branch_name: str) -> None:
+        if not branch_name:
+            return
+        subprocess.run(
+            ["git", "branch", "-D", branch_name],
+            cwd=repo_path.resolve(),
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+
     def publish_delivery(
-        self, repo_path: Path, artifact: DeliveryArtifact, output_dir: Path
+        self, repo_path: Path, artifact: DeliveryArtifact, output_dir: Path, diff_text: str = ""
     ) -> Path:
         output_dir.mkdir(parents=True, exist_ok=True)
         slug = _slugify(f"{artifact.tier.value.lower()}-{artifact.work_order_id}")
         json_path = output_dir / f"{slug}.json"
         md_path = output_dir / f"{slug}.md"
+        if diff_text:
+            (output_dir / f"{slug}.patch").write_text(diff_text, encoding="utf-8")
         json_path.write_text(
             json.dumps(artifact.model_dump(mode="json"), indent=2, ensure_ascii=False),
             encoding="utf-8",

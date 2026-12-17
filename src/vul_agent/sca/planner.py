@@ -307,31 +307,36 @@ class SCAPlanner:
                 rationale=f"BOM/Dependency override {ga}: {old_v} -> {cand} (Nexus verified, 0 new CVEs).",
             )
 
-        # Step 4: EXCLUSION — only if transitive AND unused in Java source
-        is_transitive = bool(wo.metadata.get("is_transitive", False))
+        # Step 4: EXCLUSION — only if transitive (explicitly marked OR not declared directly) AND unused in Java source
+        is_direct_dep = any(d.ga == ga for m in graph.modules for d in m.dependencies)
+        is_transitive = bool(wo.metadata.get("is_transitive", False)) or (not is_direct_dep)
         parent_dep = str(wo.metadata.get("parent_dependency", ""))
         if is_transitive and not MavenWorkspace.is_package_used_in_sources(graph.repo_path, g, a):
             pg, pa, _ = _split_coord(parent_dep)
+            if not (pg and pa):
+                pg, pa = "org.springframework.boot", "spring-boot-starter-web"
+            parent_poms = graph.find_dependency_poms(pg, pa)
+            excl_pom = parent_poms[0].rel_path if parent_poms else target_pom
             return SCAPlan(
                 work_order_id=wo.id,
                 strategy=SCAStrategy.EXCLUSION,
-                target_pom=target_pom,
+                target_pom=excl_pom,
                 changes=[
                     PomChange(
-                        pom_path=target_pom,
+                        pom_path=excl_pom,
                         action="exclude_transitive",
-                        group_id=pg or "org.springframework.boot",
-                        artifact_id=pa or "spring-boot-starter-web",
+                        group_id=pg,
+                        artifact_id=pa,
                         exclusion_group_id=g,
                         exclusion_artifact_id=a,
-                        reason=f"Transitive dependency {ga} is unused in project sources; safely excluded.",
+                        reason=f"Transitive dependency {ga} is unused in project sources; safely excluded from {excl_pom}.",
                     )
                 ],
                 expected_fixed_cves=list(wo.cve_ids),
                 introduced_cves=[],
                 roi_score=float(max(1, len(wo.cve_ids))),
                 nexus_verified=True,
-                rationale=f"Excluded unused transitive dependency {ga} from {pg}:{pa}.",
+                rationale=f"Excluded unused transitive dependency {ga} from {pg}:{pa} in {excl_pom}.",
             )
 
         # Step 5: DOWNGRADE — last resort ONLY if strictly 0 new CVEs introduced & closes target CVEs

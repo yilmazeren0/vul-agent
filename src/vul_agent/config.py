@@ -24,6 +24,23 @@ class NetworkConfig(BaseModel):
             return env_ca
         return True
 
+    def build_httpx_client(self, base_url: str):
+        import ssl
+        import httpx
+
+        verify = self.resolved_verify()
+        if isinstance(verify, str):
+            verify = ssl.create_default_context(cafile=verify)
+        kwargs: dict = {
+            "base_url": base_url.rstrip("/"),
+            "verify": verify,
+            "timeout": self.timeout_seconds,
+        }
+        proxy = self.https_proxy or self.http_proxy
+        if proxy:
+            kwargs["proxy"] = proxy
+        return httpx.Client(**kwargs)
+
 
 class AdapterEndpointsConfig(BaseModel):
     jira_mode: Literal["fixture", "http"] = "fixture"

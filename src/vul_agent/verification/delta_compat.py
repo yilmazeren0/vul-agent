@@ -83,16 +83,21 @@ class DeltaCompatChecker:
             resolved=resolved,
         )
 
-    def run_enforcer(self, repo_path: Path, env: dict[str, str] | None = None) -> str:
+    def run_enforcer(
+        self, repo_path: Path, env: dict[str, str] | None = None, offline: bool = False
+    ) -> str:
         if not shutil.which(self.maven_cmd):
             return ""
+        cmd = [
+            self.maven_cmd,
+            "-B",
+            "org.apache.maven.plugins:maven-enforcer-plugin:3.4.1:enforce",
+            "-Drules=dependencyConvergence",
+        ]
+        if offline:
+            cmd.append("-o")
         proc = subprocess.run(
-            [
-                self.maven_cmd,
-                "-B",
-                "org.apache.maven.plugins:maven-enforcer-plugin:3.4.1:enforce",
-                "-Drules=dependencyConvergence",
-            ],
+            cmd,
             cwd=repo_path,
             env=env,
             capture_output=True,
@@ -100,6 +105,56 @@ class DeltaCompatChecker:
             check=False,
         )
         return (proc.stdout or "") + "\n" + (proc.stderr or "")
+
+    def resolve_classpath_jars(
+        self, repo_path: Path, env: dict[str, str] | None = None, offline: bool = False
+    ) -> dict[str, Path]:
+        """Resolves Maven compile classpath JARs keyed by artifactId for before/after JApiCmp comparison."""
+        if not shutil.which(self.maven_cmd):
+            return {}
+        cmd = [
+            self.maven_cmd,
+            "-B",
+            "-q",
+            "dependency:build-classpath",
+            "-Dmdep.outputFile=target/.vul-agent-cp.txt",
+        ]
+        if offline:
+            cmd.append("-o")
+        subprocess.run(cmd, cwd=repo_path, env=env, capture_output=True, text=True, check=False)
+        jars: dict[str, Path] = {}
+        for cp_file in repo_path.rglob(".vul-agent-cp.txt"):
+            text = cp_file.read_text(encoding="utf-8", errors="ignore").strip()
+            for entry in text.split(":"):
+                p = Path(entry.strip())
+                if p.suffix == ".jar" and p.exists():
+                    # Maven repository layout: .../<artifactId>/<version>/<artifactId>-<version>.jar
+                    artifact_key = p.parent.parent.name if len(p.parents) >= 2 else p.stem
+                    jars[artifact_key] = p
+        return jars
+
+    def compare_classpath_jars(
+        self,
+        before_jars: dict[str, Path],
+        after_jars: dict[str, Path],
+        env: dict[str, str] | None = None,
+    ) -> DeltaReport:
+        """Runs bytecode JApiCmp delta ONLY on dependency JARs whose version actually changed."""
+        breaking: list[str] = []
+        warnings: list[str] = []
+        for artifact_id, old_jar in before_jars.items():
+            new_jar = after_jars.get(artifact_id)
+            if new_jar is None or new_jar == old_jar:
+                continue
+            pair = self.compare_jar_pair_japicmp(old_jar, new_jar, env=env)
+            breaking.extend(pair.new_breaking)
+            warnings.extend(pair.new_warnings)
+        return DeltaReport(
+            tool="japicmp",
+            pre_existing_count=0,
+            new_breaking=sorted(set(breaking)),
+            new_warnings=sorted(set(warnings)),
+        )
 
     def extract_jar_public_api(self, jar_path: Path, env: dict[str, str] | None = None) -> set[str]:
         """Extracts public class & method signatures from a JAR using JDK `javap` (bytecode level)."""
@@ -148,7 +203,9 @@ class DeltaCompatChecker:
             if sig.startswith("CLASS:"):
                 breaking.append(f"CLASS_REMOVED:{sig[6:]}")
             elif sig.startswith("MEMBER:"):
-                breaking.append(f"METHOD_REMOVED:{sig[7:]}")
+                member = sig[7:]
+                prefix = "METHOD_REMOVED:" if "(" in member else "FIELD_REMOVED:"
+                breaking.append(f"{prefix}{member}")
         return DeltaReport(
             tool="japicmp",
             pre_existing_count=0,

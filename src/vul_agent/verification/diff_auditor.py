@@ -19,7 +19,9 @@ _SUPPRESS_PATTERNS = (
     re.compile(r"//\s*fortify", re.IGNORECASE),
 )
 _IMPORT_LINE_RE = re.compile(r"^\+\s*import\s+((?:static\s+)?[A-Za-z0-9_.*]+)\s*;")
-_TEST_DELETED_RE = re.compile(r"^-\s*(@Test\b|assert(?:Equals|True|False|NotNull|Throws|That)\b|verify\()")
+_TEST_DELETED_RE = re.compile(
+    r"^-\s*(@Test\b|@ParameterizedTest\b|(?:Assertions\.)?assert(?:Equals|True|False|NotNull|Throws|That)\b|verify\()"
+)
 
 
 def _find_empty_catch_lines(java_file: Path) -> list[int]:
@@ -67,6 +69,7 @@ class DiffAuditor:
         allowed_edit_ranges: list[LineRange] | None = None,
         catalog: OrgSecurityCatalog | None = None,
         project_base_packages: list[str] | None = None,
+        base_repo_path: Path | None = None,
     ) -> list[DiffAuditViolation]:
         violations: list[DiffAuditViolation] = []
         base_pkgs = project_base_packages or ["com.acme."]
@@ -75,6 +78,8 @@ class DiffAuditor:
         changed_lines_total = 0
         touched_files: set[str] = set()
         added_lines_by_file: dict[str, list[tuple[int, str]]] = {}
+        removed_lines_by_file: dict[str, list[tuple[int, str]]] = {}
+        old_line_cursor = 0
         new_line_cursor = 0
 
         for line in diff_text.splitlines():
@@ -87,6 +92,7 @@ class DiffAuditor:
 
             hunk_m = _HUNK_RE.match(line)
             if hunk_m:
+                old_line_cursor = int(hunk_m.group(1))
                 new_line_cursor = int(hunk_m.group(3))
                 continue
 
@@ -125,6 +131,7 @@ class DiffAuditor:
                 new_line_cursor += 1
             elif line.startswith("-"):
                 changed_lines_total += 1
+                removed_lines_by_file.setdefault(current_file, []).append((old_line_cursor, line[1:]))
                 # Rule 3: Test or assertion deletion
                 if _TEST_DELETED_RE.match(line):
                     violations.append(
@@ -135,7 +142,9 @@ class DiffAuditor:
                             severity="BLOCK",
                         )
                     )
+                old_line_cursor += 1
             else:
+                old_line_cursor += 1
                 new_line_cursor += 1
 
         # Rule 4: Diff line budget
@@ -149,49 +158,89 @@ class DiffAuditor:
                 )
             )
 
-        # Rule 5: Empty catch blocks (Tree-sitter AST on touched Java files)
+        # Rule 5: Empty catch blocks (Tree-sitter AST — before vs after delta catches deletion-only emptying!)
         for rel_file in sorted(touched_files):
             if not rel_file.endswith(".java"):
                 continue
-            empty_catches = _find_empty_catch_lines(repo_path / rel_file)
-            added_line_nums = {ln for ln, _ in added_lines_by_file.get(rel_file, [])}
-            for catch_ln in empty_catches:
-                # Flag if empty catch is inside or near added lines
-                if not added_line_nums or any(abs(catch_ln - al) <= 3 for al in added_line_nums):
+            after_catches = _find_empty_catch_lines(repo_path / rel_file)
+            if base_repo_path is not None:
+                before_count = len(_find_empty_catch_lines(base_repo_path / rel_file))
+                if len(after_catches) > before_count:
                     violations.append(
                         DiffAuditViolation(
                             rule="empty_catch_block",
                             file_path=rel_file,
-                            detail=f"Empty catch block introduced at line {catch_ln}.",
+                            detail=f"New empty catch block introduced (before={before_count}, after={len(after_catches)}).",
                             severity="BLOCK",
                         )
                     )
+            else:
+                added_line_nums = {ln for ln, _ in added_lines_by_file.get(rel_file, [])}
+                removed_line_nums = {ln for ln, _ in removed_lines_by_file.get(rel_file, [])}
+                changed_nums = added_line_nums | removed_line_nums
+                for catch_ln in after_catches:
+                    if not changed_nums or any(abs(catch_ln - al) <= 3 for al in changed_nums):
+                        violations.append(
+                            DiffAuditViolation(
+                                rule="empty_catch_block",
+                                file_path=rel_file,
+                                detail=f"Empty catch block introduced at line {catch_ln}.",
+                                severity="BLOCK",
+                            )
+                        )
 
-        # Rule 6: Allowed Edit Scope Lock (imports at top of file are exempted)
+        # Rule 6: Allowed Edit Scope Lock (blocks non-Java escapes AND out-of-range additions/deletions!)
         if allowed_edit_ranges:
             ranges_by_file: dict[str, list[LineRange]] = {}
             for r in allowed_edit_ranges:
                 ranges_by_file.setdefault(r.file_path, []).append(r)
 
-            for rel_file, added in added_lines_by_file.items():
+            for rel_file in sorted(touched_files):
+                allowed = ranges_by_file.get(rel_file, [])
+                if not allowed:
+                    violations.append(
+                        DiffAuditViolation(
+                            rule="outside_allowed_edit_scope",
+                            file_path=rel_file,
+                            detail=f"File '{rel_file}' is outside the allowed AST edit scope.",
+                            severity="BLOCK",
+                        )
+                    )
+                    continue
+
                 if not rel_file.endswith(".java"):
                     continue
-                allowed = ranges_by_file.get(rel_file, [])
-                for ln, body in added:
+
+                flagged = False
+                for ln, body in added_lines_by_file.get(rel_file, []):
                     stripped = body.strip()
                     if not stripped or stripped.startswith("import ") or stripped.startswith("package "):
                         continue
-                    if not allowed or not any(
-                        (r.start_line - 3) <= ln <= (r.end_line + 12) for r in allowed
-                    ):
+                    if not any((r.start_line - 3) <= ln <= (r.end_line + 12) for r in allowed):
                         violations.append(
                             DiffAuditViolation(
                                 rule="outside_allowed_edit_scope",
                                 file_path=rel_file,
-                                detail=f"Edit at line {ln} falls outside allowed AST slice ranges.",
+                                detail=f"Added line {ln} falls outside allowed AST slice ranges.",
                                 severity="BLOCK",
                             )
                         )
+                        flagged = True
                         break
+                if not flagged:
+                    for ln, body in removed_lines_by_file.get(rel_file, []):
+                        stripped = body.strip()
+                        if not stripped or stripped.startswith("import ") or stripped.startswith("package "):
+                            continue
+                        if not any((r.start_line - 3) <= ln <= (r.end_line + 3) for r in allowed):
+                            violations.append(
+                                DiffAuditViolation(
+                                    rule="outside_allowed_edit_scope",
+                                    file_path=rel_file,
+                                    detail=f"Deleted line {ln} falls outside allowed AST slice ranges.",
+                                    severity="BLOCK",
+                                )
+                            )
+                            break
 
         return violations

@@ -237,22 +237,28 @@ class FortifySSCRestAdapter(FortifyAdapter):
         token_env: str = "FORTIFY_SSC_TOKEN",
         network: NetworkConfig | None = None,
         include_severities: set[str] | None = None,
+        page_size: int = 200,
         client: httpx.Client | None = None,
     ):
         self.base_url = base_url.rstrip("/")
         self.token = token or os.environ.get(token_env, "")
         self.network = network or NetworkConfig()
         self.include_severities = include_severities or {"CRITICAL", "HIGH"}
+        self.page_size = max(1, page_size)
         self._client = client
+        self._owned_client: httpx.Client | None = None
 
     def _get_client(self) -> httpx.Client:
         if self._client is not None:
             return self._client
-        return httpx.Client(
-            base_url=self.base_url,
-            verify=self.network.resolved_verify(),
-            timeout=self.network.timeout_seconds,
-        )
+        if self._owned_client is None:
+            self._owned_client = self.network.build_httpx_client(self.base_url)
+        return self._owned_client
+
+    def close(self) -> None:
+        if self._owned_client is not None:
+            self._owned_client.close()
+            self._owned_client = None
 
     def _headers(self) -> dict[str, str]:
         headers = {"Accept": "application/json"}
@@ -264,13 +270,29 @@ class FortifySSCRestAdapter(FortifyAdapter):
         project_version_id = str(project_ref)
         client = self._get_client()
         url = f"{self.base_url}/api/v1/projectVersions/{project_version_id}/issues"
-        resp = client.get(
-            url,
-            params={"showsuppressed": "false", "showremoved": "false", "limit": 200},
-            headers=self._headers(),
-        )
-        resp.raise_for_status()
-        issues = resp.json().get("data", [])
+        issues: list[dict[str, Any]] = []
+        start = 0
+        while True:
+            resp = client.get(
+                url,
+                params={
+                    "showsuppressed": "false",
+                    "showremoved": "false",
+                    "start": start,
+                    "limit": self.page_size,
+                },
+                headers=self._headers(),
+            )
+            resp.raise_for_status()
+            payload = resp.json()
+            batch = payload.get("data", [])
+            issues.extend(batch)
+            total = payload.get("count")
+            if not batch or len(batch) < self.page_size:
+                break
+            start += len(batch)
+            if total is not None and start >= int(total):
+                break
 
         findings: list[FortifyFinding] = []
         for issue in issues:

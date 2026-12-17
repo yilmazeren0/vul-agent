@@ -103,14 +103,10 @@ class LearningDB:
         return datetime.now(timezone.utc).isoformat()
 
     def acquire_run_lock(self, repo_id: str, finding_key: str, work_order_id: str = "") -> bool:
-        with self._connect() as conn:
-            row = conn.execute(
-                "SELECT status FROM runs WHERE repo_id = ? AND finding_key = ?",
-                (repo_id, finding_key),
-            ).fetchone()
-            if row is not None and row["status"] in {"IN_PROGRESS", "COMPLETED"}:
-                return False
-            conn.execute(
+        conn = sqlite3.connect(str(self.db_path), isolation_level=None)
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            cur = conn.execute(
                 """
                 INSERT INTO runs (repo_id, finding_key, work_order_id, status, updated_at)
                 VALUES (?, ?, ?, 'IN_PROGRESS', ?)
@@ -118,10 +114,18 @@ class LearningDB:
                     work_order_id = excluded.work_order_id,
                     status = 'IN_PROGRESS',
                     updated_at = excluded.updated_at
+                WHERE runs.status NOT IN ('IN_PROGRESS', 'COMPLETED')
                 """,
                 (repo_id, finding_key, work_order_id, self._now()),
             )
-            return True
+            acquired = cur.rowcount == 1
+            conn.execute("COMMIT")
+            return acquired
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+        finally:
+            conn.close()
 
     def record_run_result(
         self,
