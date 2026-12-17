@@ -308,20 +308,21 @@ class RuleMockLLMAdapter(LLMAdapter):
         prompt_tokens = max(120, len(system_prompt + full_text) // 4)
         tool_calls_made = 0
 
-        # If role is fp_adversary and a helper method call is visible, optionally probe via readonly tool
+        # If role is fp_adversary and a helper method call is visible in CODE, optionally probe via readonly tool
+        code_only = full_text.split("### Org Security Catalog")[0]
         if role == "fp_adversary" and tool_executor and max_tool_calls > 0:
-            if "resolveReportPath" in full_text or "PathSanitizer" in full_text:
-                m = re.search(r"(\w+Helper|\w+Service)\.(\w+)\(", full_text)
-                if m:
-                    tool_out = tool_executor("get_symbol_body", {"class_name": m.group(1), "method_name": m.group(2)})
-                    full_text = full_text + "\n" + tool_out
-                    tool_calls_made += 1
+            m = re.search(r"(\w+Helper|\w+Service|\w+Sanitizer)\.(\w+)\(", code_only)
+            if m:
+                tool_out = tool_executor("get_symbol_body", {"class_name": m.group(1), "method_name": m.group(2)})
+                code_only = code_only + "\n" + tool_out
+                full_text = code_only + "\n" + full_text[len(full_text.split("### Org Security Catalog")[0]) :]
+                tool_calls_made += 1
 
         payload: dict[str, Any]
         if role == "fp_adversary":
-            payload = self._mock_adversary(full_text)
+            payload = self._mock_adversary(code_only, full_text)
         elif role == "code_fixer":
-            payload = self._mock_fixer(full_text)
+            payload = self._mock_fixer(code_only, full_text)
         elif role == "finding_validator":
             payload = self._mock_validator(full_text)
         else:
@@ -341,23 +342,23 @@ class RuleMockLLMAdapter(LLMAdapter):
             latency_ms=(time.perf_counter() - t0) * 1000.0,
         )
 
-    def _mock_adversary(self, text: str) -> dict[str, Any]:
-        # Detect intentional false positives via Org Security Catalog / DTO validation / helper sanitizer
-        if "PathSanitizer.resolveUnderRoot" in text:
+    def _mock_adversary(self, code_only: str, full_text: str) -> dict[str, Any]:
+        # Detect intentional false positives strictly inside CODE / DTO / tool-inspected helper bodies!
+        if "PathSanitizer.resolveUnderRoot" in code_only:
             return {
                 "decision": "FALSE_POSITIVE_DRAFT",
                 "sanitizer_evidence": "Path is canonicalized and bounded by PathSanitizer.resolveUnderRoot",
                 "confidence": 0.94,
                 "reasoning": "Upstream helper enforces approved Org Security Catalog path containment.",
             }
-        if '@Pattern(regexp = "^[A-Z0-9_]' in text or "SqlInputValidator.requireAlphanumericCode" in text:
+        if '@Pattern(regexp = "^[A-Z0-9_]' in code_only or "SqlInputValidator.requireAlphanumericCode" in code_only:
             return {
                 "decision": "FALSE_POSITIVE_DRAFT",
                 "sanitizer_evidence": "DTO field constrained by strict alphanumeric @Pattern / SqlInputValidator",
                 "confidence": 0.91,
                 "reasoning": "Input cannot contain SQL metacharacters due to Bean Validation @Pattern constraint.",
             }
-        if "CWE-639" in text or "IDOR" in text or "findAccountById" in text:
+        if "CWE-639" in full_text or "IDOR" in full_text or "findAccountById" in code_only:
             return {
                 "decision": "NEEDS_HUMAN",
                 "exploit_path": "Account ID from path parameter lacks tenant/owner authorization check",
@@ -371,7 +372,9 @@ class RuleMockLLMAdapter(LLMAdapter):
             "reasoning": "Exploitable taint path confirmed from source to sink.",
         }
 
-    def _mock_fixer(self, text: str) -> dict[str, Any]:
+    def _mock_fixer(self, code_only: str, full_text: str) -> dict[str, Any]:
+        text = code_only
+        catalog_text = full_text[len(code_only) :]
         sink_file_m = re.search(r"### Sink Anchor:\s*([^:\s]+):(\d+)", text)
         sink_file = sink_file_m.group(1) if sink_file_m else ""
 
@@ -393,7 +396,7 @@ class RuleMockLLMAdapter(LLMAdapter):
                     "summary": "Suppressed warning",
                 }
 
-        if "CWE-639" in text or "IDOR" in text or "findAccountById" in text:
+        if "CWE-639" in full_text or "IDOR" in full_text or "findAccountById" in text:
             return {
                 "status": "NEEDS_HUMAN",
                 "blocks": [],
@@ -428,7 +431,7 @@ class RuleMockLLMAdapter(LLMAdapter):
             path_m2 = re.search(r"(Path\s+(\w+)\s*=\s*baseDir\.resolve\((\w+)\);)", text)
             if path_m2 and sink_file:
                 orig, target_var, user_var = path_m2.group(1), path_m2.group(2), path_m2.group(3)
-                has_catalog = "PathSanitizer.resolveUnderRoot" in text
+                has_catalog = "PathSanitizer" in catalog_text
                 if has_catalog:
                     rep = f"Path {target_var} = com.acme.banking.security.PathSanitizer.resolveUnderRoot(baseDir, {user_var});"
                 else:
@@ -450,7 +453,7 @@ class RuleMockLLMAdapter(LLMAdapter):
                 }
         elif sink_file:
             orig, target_var, base_arg, user_var = path_m.group(1), path_m.group(2), path_m.group(3), path_m.group(4)
-            has_catalog = "PathSanitizer.resolveUnderRoot" in text
+            has_catalog = "PathSanitizer" in catalog_text
             if has_catalog:
                 rep = f"Path {target_var} = com.acme.banking.security.PathSanitizer.resolveUnderRoot(Path.of({base_arg}), {user_var});"
             else:
@@ -475,7 +478,7 @@ class RuleMockLLMAdapter(LLMAdapter):
         ssrf_m = re.search(r"(restTemplate\.getForObject\(\s*(\w+)\s*,\s*String\.class\s*\))", text)
         if ssrf_m and sink_file:
             orig, url_var = ssrf_m.group(1), ssrf_m.group(2)
-            has_catalog = "UrlAllowlistValidator.validateApprovedInternalHost" in text
+            has_catalog = "UrlAllowlistValidator" in catalog_text
             if has_catalog:
                 rep = f"restTemplate.getForObject(com.acme.banking.security.UrlAllowlistValidator.validateApprovedInternalHost({url_var}), String.class)"
                 return {
@@ -496,7 +499,7 @@ class RuleMockLLMAdapter(LLMAdapter):
         if cmd_m and sink_file:
             orig, prefix_cmd, arg_var = cmd_m.group(1), cmd_m.group(2).strip(), cmd_m.group(3)
             bin_cmd = prefix_cmd.split()[0]
-            has_catalog = "CommandArgAllowlist.requireSafeReportId" in text
+            has_catalog = "CommandArgAllowlist" in catalog_text
             safe_arg = (
                 f"com.acme.banking.security.CommandArgAllowlist.requireSafeReportId({arg_var})"
                 if has_catalog
@@ -518,9 +521,9 @@ class RuleMockLLMAdapter(LLMAdapter):
 
         # Log Injection pattern: log.info("...", userRef)
         log_m = re.search(r'(log\.(?:info|warn|error)\(\s*"([^"]+)"\s*,\s*(\w+)\s*\);)', text)
-        if log_m and "CWE-117" in text and sink_file:
+        if log_m and "CWE-117" in full_text and sink_file:
             orig, msg_fmt, var_name = log_m.group(1), log_m.group(2), log_m.group(3)
-            has_catalog = "LogSanitizer.cleanForLog" in text
+            has_catalog = "LogSanitizer" in catalog_text
             if has_catalog:
                 rep = f'log.info("{msg_fmt}", com.acme.banking.security.LogSanitizer.cleanForLog({var_name}));'
             else:
