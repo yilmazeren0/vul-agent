@@ -24,6 +24,7 @@ MECHANICAL_CWE_HANDLERS: dict[str, str] = {
     "CWE-338": "weak_rng_to_secure_random",
     "CWE-614": "insecure_cookie_flags",
     "CWE-1004": "insecure_cookie_flags",
+    "CWE-328": "weak_hash_to_sha256",
 }
 
 

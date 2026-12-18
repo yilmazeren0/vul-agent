@@ -21,6 +21,131 @@ _BREAKING_JAPICMP_PREFIXES = (
     "FIELD_REMOVED",
     "SUPERCLASS_REMOVED",
 )
+_INTERNAL_SHADED_RE = re.compile(
+    r"(?:^|\.)(?:internal|shaded|shadow|repackaged|cglib|javassist)(?:\.|$)",
+    re.IGNORECASE,
+)
+_JAVA_IMPORT_RE = re.compile(
+    r"^\s*import\s+(static\s+)?([A-Za-z0-9_$.]+(?:\.\*)?)\s*;",
+    re.MULTILINE,
+)
+
+
+def is_internal_or_shaded_class(fqn: str) -> bool:
+    """Returns True for shaded/internal library packages that carry no binary compatibility guarantee."""
+    if not fqn or fqn in {"module-info", "package-info"} or fqn.endswith(".package-info"):
+        return True
+    return bool(_INTERNAL_SHADED_RE.search(fqn))
+
+
+def extract_repo_referenced_imports(repo_path: Path) -> tuple[set[str], set[str]]:
+    """Extracts external Java classes and wildcard packages referenced by the repository."""
+    exact_classes: set[str] = set()
+    wildcard_packages: set[str] = set()
+    for jf in repo_path.rglob("*.java"):
+        try:
+            rel_parts = jf.relative_to(repo_path).parts
+        except ValueError:
+            continue
+        if "target" in rel_parts or ".worktrees" in rel_parts or ".git" in rel_parts:
+            continue
+        text = jf.read_text(encoding="utf-8", errors="ignore")
+        for m in _JAVA_IMPORT_RE.finditer(text):
+            is_static = bool(m.group(1))
+            target = m.group(2).strip()
+            if target.startswith(("java.", "javax.")):
+                continue
+            if target.endswith(".*"):
+                prefix = target[:-1]  # keep trailing dot
+                if is_static:
+                    # import static pkg.ClassName.*; -> class is pkg.ClassName
+                    cls = target[:-2]
+                    exact_classes.add(cls)
+                else:
+                    wildcard_packages.add(prefix)
+            elif is_static:
+                # import static pkg.ClassName.MEMBER; -> class is pkg.ClassName
+                cls = target.rsplit(".", 1)[0] if "." in target else target
+                exact_classes.add(cls)
+            else:
+                exact_classes.add(target)
+    return exact_classes, wildcard_packages
+
+
+def parse_javap_public_descriptors(javap_stdout: str) -> set[str]:
+    """
+    Parses `javap -public -s` output into erased JVM binary compatibility signatures.
+    Using JVM descriptors ignores binary-compatible source changes such as `throws`
+    adjustments, `final` removal, or generic wildcard widening (`List<Object[]>` vs
+    `List<? extends Object[]>`), while still catching true binary breaks (`CLASS_REMOVED`,
+    `METHOD_REMOVED`, `FIELD_REMOVED`, return-type or static modifier changes).
+    """
+    signatures: set[str] = set()
+    current_cls = ""
+    pending_member: tuple[bool, str, bool] | None = None  # (is_method, name, is_static)
+
+    cls_re = re.compile(
+        r"public\s+(?:(?:abstract|final|sealed|non-sealed)\s+)*(?:class|interface|enum|record)\s+([^\s{<]+)"
+    )
+    method_name_re = re.compile(r"([A-Za-z0-9_$.<>]+)\s*\(")
+    field_name_re = re.compile(r"([A-Za-z0-9_$]+)\s*;$")
+
+    for line in javap_stdout.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        cls_m = cls_re.match(stripped)
+        if cls_m:
+            current_cls = cls_m.group(1)
+            pending_member = None
+            signatures.add(f"CLASS:{current_cls}")
+            continue
+        if stripped == "}":
+            current_cls = ""
+            pending_member = None
+            continue
+        if not current_cls:
+            continue
+        if stripped.startswith("descriptor:") and pending_member is not None:
+            desc = stripped.split(":", 1)[1].strip()
+            is_method, name, is_static = pending_member
+            tag = "static" if is_static else "instance"
+            if is_method:
+                signatures.add(f"MEMBER:{current_cls}#{tag}#{name}{desc}")
+            else:
+                signatures.add(f"MEMBER:{current_cls}#{tag}#{name}:{desc}")
+            pending_member = None
+            continue
+        if stripped.startswith("public ") and stripped.endswith(";"):
+            if "(" in stripped:
+                before_paren = stripped.split("(", 1)[0]
+                m = method_name_re.search(stripped)
+                if m:
+                    is_static = bool(re.search(r"\bstatic\b", before_paren))
+                    pending_member = (True, m.group(1), is_static)
+            else:
+                m = field_name_re.search(stripped)
+                if m:
+                    prefix = stripped[: m.start()]
+                    is_static = bool(re.search(r"\bstatic\b", prefix))
+                    pending_member = (False, m.group(1), is_static)
+    return signatures
+
+
+def _class_matches_references(
+    cls_fqn: str,
+    referenced_classes: set[str] | None,
+    referenced_packages: set[str] | None,
+) -> bool:
+    if referenced_classes is None and referenced_packages is None:
+        return True
+    if referenced_classes and cls_fqn in referenced_classes:
+        return True
+    if referenced_packages:
+        for pkg in referenced_packages:
+            if cls_fqn.startswith(pkg):
+                return True
+    return False
 
 
 def parse_enforcer_conflicts(maven_output: str) -> set[str]:
@@ -46,6 +171,9 @@ class DeltaCompatChecker:
     Computes `after - before` deltas for Maven Enforcer `dependencyConvergence` and JApiCmp
     bytecode signatures so pre-existing project warnings NEVER block automation.
     """
+
+    # Process-wide cache of JAR bytecode public API signatures keyed by (jar_path, mtime_ns, subset_key)
+    _JAR_API_CACHE: dict[tuple[str, int, tuple[str, ...] | None], set[str]] = {}
 
     def __init__(self, maven_cmd: str = "mvn", java_home: str | None = None):
         self.maven_cmd = maven_cmd
@@ -138,15 +266,32 @@ class DeltaCompatChecker:
         before_jars: dict[str, Path],
         after_jars: dict[str, Path],
         env: dict[str, str] | None = None,
+        repo_path: Path | None = None,
     ) -> DeltaReport:
-        """Runs bytecode JApiCmp delta ONLY on dependency JARs whose version actually changed."""
+        """
+        Runs bytecode JApiCmp delta ONLY on dependency JARs whose version actually changed.
+        When `repo_path` is provided, scopes bytecode comparison to non-internal classes
+        actually referenced by the application (avoiding false-positive blockers on shaded
+        internals or unused transitive CVE removals like Logback SocketReceiver).
+        """
+        ref_classes: set[str] | None = None
+        ref_pkgs: set[str] | None = None
+        if repo_path is not None and repo_path.exists():
+            ref_classes, ref_pkgs = extract_repo_referenced_imports(repo_path)
+
         breaking: list[str] = []
         warnings: list[str] = []
         for artifact_id, old_jar in before_jars.items():
             new_jar = after_jars.get(artifact_id)
             if new_jar is None or new_jar == old_jar:
                 continue
-            pair = self.compare_jar_pair_japicmp(old_jar, new_jar, env=env)
+            pair = self.compare_jar_pair_japicmp(
+                old_jar,
+                new_jar,
+                env=env,
+                referenced_classes=ref_classes,
+                referenced_packages=ref_pkgs,
+            )
             breaking.extend(pair.new_breaking)
             warnings.extend(pair.new_warnings)
         return DeltaReport(
@@ -156,7 +301,13 @@ class DeltaCompatChecker:
             new_warnings=sorted(set(warnings)),
         )
 
-    def extract_jar_public_api(self, jar_path: Path, env: dict[str, str] | None = None) -> set[str]:
+    def extract_jar_public_api(
+        self,
+        jar_path: Path,
+        env: dict[str, str] | None = None,
+        referenced_classes: set[str] | None = None,
+        referenced_packages: set[str] | None = None,
+    ) -> set[str]:
         """Extracts public class & method signatures from a JAR using JDK `javap` (bytecode level)."""
         javap = str(Path(self.java_home) / "bin/javap") if self.java_home else (shutil.which("javap") or "javap")
         if not jar_path.exists():
@@ -165,49 +316,91 @@ class DeltaCompatChecker:
         with zipfile.ZipFile(jar_path, "r") as zf:
             for name in zf.namelist():
                 if name.endswith(".class") and "$" not in name and not name.startswith("META-INF/"):
-                    class_names.append(name[:-6].replace("/", "."))
+                    fqn = name[:-6].replace("/", ".")
+                    if is_internal_or_shaded_class(fqn):
+                        continue
+                    if not _class_matches_references(fqn, referenced_classes, referenced_packages):
+                        continue
+                    class_names.append(fqn)
         if not class_names:
             return set()
 
+        class_names.sort()
+        mtime_ns = jar_path.stat().st_mtime_ns
+        subset_key = tuple(class_names) if (referenced_classes is not None or referenced_packages is not None) else None
+        cache_key = (str(jar_path), mtime_ns, subset_key)
+        cached = self._JAR_API_CACHE.get(cache_key)
+        if cached is not None:
+            return set(cached)
+
         signatures: set[str] = set()
-        # Batch in chunks of 40 classes
-        for i in range(0, len(class_names), 40):
-            chunk = class_names[i : i + 40]
+        # Batch in chunks of 300 classes using `javap -public -s` (JVM erased descriptors)
+        for i in range(0, len(class_names), 300):
+            chunk = class_names[i : i + 300]
             proc = subprocess.run(
-                [javap, "-public", "-cp", str(jar_path), *chunk],
+                [javap, "-public", "-s", "-cp", str(jar_path), *chunk],
                 env=env,
                 capture_output=True,
                 text=True,
                 check=False,
             )
-            current_cls = ""
-            for line in proc.stdout.splitlines():
-                stripped = line.strip()
-                cls_m = re.match(r"public\s+(?:abstract\s+|final\s+)?(?:class|interface|enum)\s+([^\s{<]+)", stripped)
-                if cls_m:
-                    current_cls = cls_m.group(1)
-                    signatures.add(f"CLASS:{current_cls}")
-                elif current_cls and stripped.startswith("public ") and stripped.endswith(";"):
-                    signatures.add(f"MEMBER:{current_cls}#{stripped}")
+            signatures.update(parse_javap_public_descriptors(proc.stdout))
+        self._JAR_API_CACHE[cache_key] = set(signatures)
         return signatures
 
-    def compare_jar_pair_japicmp(
-        self, old_jar: Path, new_jar: Path, env: dict[str, str] | None = None
+    @staticmethod
+    def compute_filtered_sig_delta(
+        old_sigs: set[str],
+        new_sigs: set[str],
+        referenced_classes: set[str] | None = None,
+        referenced_packages: set[str] | None = None,
     ) -> DeltaReport:
-        """Compares bytecode public API between baseline JAR and upgraded JAR."""
-        old_sigs = self.extract_jar_public_api(old_jar, env=env)
-        new_sigs = self.extract_jar_public_api(new_jar, env=env)
+        """Computes breaking JApiCmp delta while ignoring internal/shaded and unreferenced classes."""
         removed = sorted(old_sigs - new_sigs)
         breaking: list[str] = []
         for sig in removed:
             if sig.startswith("CLASS:"):
-                breaking.append(f"CLASS_REMOVED:{sig[6:]}")
+                cls_fqn = sig[6:]
+                if is_internal_or_shaded_class(cls_fqn):
+                    continue
+                if not _class_matches_references(cls_fqn, referenced_classes, referenced_packages):
+                    continue
+                breaking.append(f"CLASS_REMOVED:{cls_fqn}")
             elif sig.startswith("MEMBER:"):
                 member = sig[7:]
+                cls_fqn = member.split("#", 1)[0]
+                if is_internal_or_shaded_class(cls_fqn):
+                    continue
+                if not _class_matches_references(cls_fqn, referenced_classes, referenced_packages):
+                    continue
                 prefix = "METHOD_REMOVED:" if "(" in member else "FIELD_REMOVED:"
                 breaking.append(f"{prefix}{member}")
         return DeltaReport(
             tool="japicmp",
             pre_existing_count=0,
             new_breaking=breaking,
+        )
+
+    def compare_jar_pair_japicmp(
+        self,
+        old_jar: Path,
+        new_jar: Path,
+        env: dict[str, str] | None = None,
+        referenced_classes: set[str] | None = None,
+        referenced_packages: set[str] | None = None,
+    ) -> DeltaReport:
+        """Compares bytecode public API between baseline JAR and upgraded JAR."""
+        extra_kwargs: dict[str, set[str] | None] = {}
+        if referenced_classes is not None or referenced_packages is not None:
+            extra_kwargs["referenced_classes"] = referenced_classes
+            extra_kwargs["referenced_packages"] = referenced_packages
+        old_sigs = self.extract_jar_public_api(old_jar, env=env, **extra_kwargs)
+        if not old_sigs:
+            return DeltaReport(tool="japicmp", pre_existing_count=0)
+        new_sigs = self.extract_jar_public_api(new_jar, env=env, **extra_kwargs)
+        return self.compute_filtered_sig_delta(
+            old_sigs,
+            new_sigs,
+            referenced_classes=referenced_classes,
+            referenced_packages=referenced_packages,
         )

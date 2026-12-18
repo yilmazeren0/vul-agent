@@ -21,10 +21,38 @@ class MavenBuildResult(BaseModel):
     tests_failed: int = 0
 
 
-def detect_preferred_java_home(explicit_java_home: str | None = None) -> str | None:
+def read_pom_java_version(repo_path: Path | None) -> int | None:
+    """Reads <java.version> or <maven.compiler.release> from root pom.xml."""
+    if repo_path is None:
+        return None
+    pom = repo_path / "pom.xml"
+    if not pom.exists():
+        return None
+    text = pom.read_text(encoding="utf-8", errors="ignore")
+    for tag in ("java.version", "maven.compiler.release", "maven.compiler.source"):
+        m = re.search(rf"<{re.escape(tag)}>\s*(\d+)", text)
+        if m:
+            return int(m.group(1))
+    return None
+
+
+def detect_preferred_java_home(
+    explicit_java_home: str | None = None, repo_path: Path | None = None
+) -> str | None:
     if explicit_java_home and Path(explicit_java_home).exists():
         return explicit_java_home
-    # Prefer local Temurin JDK 17 for Spring Boot 2.7 / 3.x compatibility if installed
+
+    desired = read_pom_java_version(repo_path)
+    # If project targets Java >= 21 (e.g., Spring Boot 4 / JDK 24), use system JDK 21+/24!
+    if desired is not None and desired >= 21:
+        sys_jdk = os.environ.get("JAVA_HOME")
+        if sys_jdk and Path(sys_jdk).exists():
+            return sys_jdk
+        for cand in sorted(Path("/Library/Java/JavaVirtualMachines").glob("jdk-2*/Contents/Home"), reverse=True):
+            if (cand / "bin/java").exists():
+                return str(cand)
+
+    # Otherwise prefer local Temurin JDK 17 for Spring Boot 2.7 / 3.x / 4.0 compatibility
     local_jdks = Path.home() / ".local/jdks"
     if local_jdks.exists():
         for cand in sorted(local_jdks.glob("jdk-17*/Contents/Home")):
@@ -136,12 +164,16 @@ class VerificationSandbox:
         finally:
             self.git_adapter.remove_worktree(repo_path, wt)
 
-    def build_env(self) -> dict[str, str]:
+    def build_env(self, repo_path: Path | None = None) -> dict[str, str]:
         env = dict(os.environ)
-        if self.java_home:
-            env["JAVA_HOME"] = self.java_home
-            env["PATH"] = f"{self.java_home}/bin:{env.get('PATH', '')}"
-        truststore = ensure_maven_truststore(self.java_home, self.ca_bundle_path)
+        jhome = detect_preferred_java_home(
+            explicit_java_home=None if repo_path else self.java_home,
+            repo_path=repo_path,
+        ) or self.java_home
+        if jhome:
+            env["JAVA_HOME"] = jhome
+            env["PATH"] = f"{jhome}/bin:{env.get('PATH', '')}"
+        truststore = ensure_maven_truststore(jhome, self.ca_bundle_path)
         maven_opts = env.get("MAVEN_OPTS", "")
         if truststore and "javax.net.ssl.trustStore" not in maven_opts:
             maven_opts = (
@@ -174,7 +206,7 @@ class VerificationSandbox:
         proc = subprocess.run(
             cmd,
             cwd=worktree_path,
-            env=self.build_env(),
+            env=self.build_env(repo_path=worktree_path),
             capture_output=True,
             text=True,
             timeout=timeout_seconds,

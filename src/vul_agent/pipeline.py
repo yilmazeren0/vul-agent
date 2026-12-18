@@ -281,7 +281,7 @@ class RemediationPipeline:
         committed_sha = ""
 
         with self.sandbox.isolated_worktree(repo_path, branch_name) as wt:
-            env = self.sandbox.build_env()
+            env = self.sandbox.build_env(repo_path=wt)
             before_enforcer = ""
             before_jars: dict[str, Path] = {}
             if not self.skip_maven_build and self.config.ablation.enable_delta_compat and (wt / "pom.xml").exists():
@@ -327,7 +327,7 @@ class RemediationPipeline:
                                 wt, env=env, offline=self.config.verification.maven_offline
                             )
                             verification.japicmp_delta = self.delta_compat.compare_classpath_jars(
-                                before_jars, after_jars, env=env
+                                before_jars, after_jars, env=env, repo_path=wt
                             )
 
                 if self.config.ablation.enable_diff_auditor:
@@ -487,6 +487,7 @@ class RemediationPipeline:
             min_tokens=self.config.sast.token_budget_min,
             max_tokens=self.config.sast.token_budget_max,
             full_file_mode=not self.config.ablation.enable_ast_slicer,
+            enable_one_hop_helpers=self.config.ablation.enable_one_hop_helpers,
         )
 
         verification = VerificationResult()
@@ -541,7 +542,18 @@ class RemediationPipeline:
                     verification.test_ok = mvn_res.ok
                     verification.failure_summary = mvn_res.error_summary
                     if not mvn_res.ok:
-                        return VerifyStepOutput(ok=False, error_summary=mvn_res.error_summary)
+                        feedback = mvn_res.error_summary
+                        # Adaptive retry: on missing symbol/package errors, attach file's import header
+                        if any(k in feedback for k in ("cannot find symbol", "package ", "incompatible types")):
+                            headers: list[str] = []
+                            for mf in patch_res.modified_files[:2]:
+                                mp = wt / mf
+                                if mp.exists():
+                                    head_lines = "\n".join(mp.read_text(encoding="utf-8", errors="ignore").splitlines()[:25])
+                                    headers.append(f"// Current top of {mf}:\n{head_lines}")
+                            if headers:
+                                feedback = feedback + "\n\n" + "\n\n".join(headers)
+                        return VerifyStepOutput(ok=False, error_summary=feedback)
 
                 # Offline Semgrep Micro Re-Scan
                 if self.config.ablation.enable_semgrep_rescan:
@@ -587,6 +599,17 @@ class RemediationPipeline:
                 if preview.tier.value in {"TIER_1", "TIER_2"} and verification.diff_text.strip():
                     committed_sha = self.git_adapter.commit_changes(
                         wt, f"sec({wo.id}): remediate {wo.cwe_id or wo.category}"
+                    )
+            elif self.config.ablation.enable_auto_learning and wo.cwe_id:
+                # Self-improving learning loop: persist guardrail/validator rejection lessons into SQLite
+                if verification.diff_audit_blocked:
+                    rules_hit = ", ".join(sorted({v.rule for v in verification.diff_audit_violations if v.severity == "BLOCK"}))
+                    self.db.record_learned_guidance(
+                        wo.cwe_id, f"Avoid triggering Diff-Auditor rules ({rules_hit}) when patching {wo.cwe_id}."
+                    )
+                elif llm_res.outcome == "VALIDATION_REJECTED" and llm_res.notes:
+                    self.db.record_learned_guidance(
+                        wo.cwe_id, f"Validator feedback: {llm_res.notes[:200]}"
                     )
 
         if not committed_sha:

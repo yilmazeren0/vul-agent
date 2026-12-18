@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import Counter
 import json
 import shutil
 import subprocess
@@ -45,8 +46,8 @@ class SemgrepMicroScanner:
             return []
 
     @staticmethod
-    def _finding_keys(results: list[dict], root_dir: Path) -> set[str]:
-        keys: set[str] = set()
+    def _finding_counts(results: list[dict], root_dir: Path) -> Counter[str]:
+        counts: Counter[str] = Counter()
         root_resolved = root_dir.resolve()
         for r in results:
             check_id = str(r.get("check_id", "unknown"))
@@ -61,8 +62,8 @@ class SemgrepMicroScanner:
                 meta = extra.get("metadata", {})
                 if isinstance(meta, dict):
                     cwe = str(meta.get("cwe", ""))
-            keys.add(f"{check_id}|{cwe}|{rel}")
-        return keys
+            counts[f"{check_id}|{cwe}|{rel}"] += 1
+        return counts
 
     def rescan_delta(
         self,
@@ -91,12 +92,16 @@ class SemgrepMicroScanner:
             elif base_resolved in rp.parents or rp == base_resolved:
                 before_results.append(r)
 
-        before_keys = self._finding_keys(before_results, base_resolved)
-        after_keys = self._finding_keys(after_results, patched_resolved)
+        before_counts = self._finding_counts(before_results, base_resolved)
+        after_counts = self._finding_counts(after_results, patched_resolved)
+
+        # Multiset delta catches added duplicate findings of the same rule in the same file!
+        added = after_counts - before_counts
+        removed = before_counts - after_counts
 
         return DeltaReport(
             tool="semgrep",
-            pre_existing_count=len(before_keys),
-            new_breaking=sorted(after_keys - before_keys),
-            resolved=sorted(before_keys - after_keys),
+            pre_existing_count=sum(before_counts.values()),
+            new_breaking=sorted(added.elements()),
+            resolved=sorted(removed.elements()),
         )

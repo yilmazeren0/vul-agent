@@ -143,6 +143,8 @@ class AblationFlags(BaseModel):
     enable_semgrep_rescan: bool = True
     enable_delta_compat: bool = True
     enable_pinning_cleaner: bool = True
+    enable_one_hop_helpers: bool = True
+    enable_auto_learning: bool = True
 
 
 class VulAgentConfig(BaseModel):

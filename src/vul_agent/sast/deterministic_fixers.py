@@ -72,6 +72,8 @@ class DeterministicFixerRegistry:
             updated, blocks, summary = self._fix_weak_rng(original, work_order.sink_file, work_order.sink_line)
         elif handler == "insecure_cookie_flags":
             updated, blocks, summary = self._fix_insecure_cookie(original, work_order.sink_file, work_order.sink_line)
+        elif handler == "weak_hash_to_sha256":
+            updated, blocks, summary = self._fix_weak_hash(original, work_order.sink_file, work_order.sink_line)
         else:
             return DeterministicFixResult(applied=False, handler_name=handler, error="Unhandled fixer")
 
@@ -260,3 +262,23 @@ class DeterministicFixerRegistry:
             rationale="Enforce HttpOnly and Secure cookie flags (CWE-614 / CWE-1004)",
         )
         return updated, [block], "Set HttpOnly(true) and Secure(true) flags on cookie"
+
+    def _fix_weak_hash(
+        self, source: str, rel_file: str, sink_line: int | None
+    ) -> tuple[str, list[SearchReplaceBlock], str]:
+        pat = re.compile(r'MessageDigest\.getInstance\(\s*"(?:MD5|SHA-1|SHA1)"\s*\)')
+        matches = list(pat.finditer(source))
+        match = _nearest_match(matches, source, sink_line)
+        if match is None:
+            return source, [], "No weak MD5/SHA-1 MessageDigest call matched"
+
+        old_call = match.group(0)
+        new_call = 'MessageDigest.getInstance("SHA-256")'
+        updated = source[: match.start()] + new_call + source[match.end() :]
+        block = SearchReplaceBlock(
+            file_path=rel_file,
+            search=old_call,
+            replace=new_call,
+            rationale="Upgrade broken MD5/SHA-1 hash algorithm to SHA-256 (CWE-328)",
+        )
+        return updated, [block], "Upgraded MessageDigest algorithm to SHA-256"

@@ -20,7 +20,7 @@ sanitizers:
     class_fqn: com.acme.banking.security.UrlAllowlistValidator
     method_signature: "URI validateApprovedInternalHost(String rawUrl)"
     usage_example: "URI safeUri = UrlAllowlistValidator.validateApprovedInternalHost(targetUrl);"
-    notes: "Blocks private metadata IPs (169.254.169.254), non-https schemes, and unapproved hosts."
+    notes: "Blocks private metadata IPs (169.254.169.254), non-https schemes, and unapproved hosts. In treasury use com.acme.treasury.security.DeskValidator.validateApprovedInternalHost; in ledger use com.acme.ledger.security.LedgerUrlValidator.validateApprovedInternalHost."
 
   - name: LogSanitizer
     cwe: CWE-117
@@ -44,10 +44,13 @@ allowed_import_prefixes:
   - org.slf4j.
   - org.apache.commons.lang3.
   - org.owasp.encoder.
+  - com.fasterxml.jackson.
+  - tools.jackson.
   - com.acme.
   - java.security.SecureRandom
 
 noise_suppression_rules:
   - "Fields validated by @Pattern('^[A-Z0-9_-]+$') or Java enum binding cannot carry SQL/command injection payloads."
   - "Paths resolved strictly via PathSanitizer.resolveUnderRoot(...) are protected against CWE-22 path traversal."
-  - "Spring Data JPA derived queries and JdbcTemplate with ? placeholders are parameterized and not vulnerable to CWE-89."
+  - "Spring Data JPA derived queries, JPQL named parameters (:param), JdbcClient .param(...), and JdbcTemplate with ? placeholders are parameterized and not vulnerable to CWE-89."
+  - "Strings verified against a fixed static Set.of(...) allowlist (e.g., DeskValidator.requireValidDesk) or Java Enum.valueOf(...) cannot carry injection payloads."

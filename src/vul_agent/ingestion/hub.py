@@ -21,25 +21,27 @@ def normalize_repo_path(raw_path: str, repo_root: Path) -> str:
     cleaned = _WINDOWS_DRIVE_RE.sub("", cleaned).lstrip("/")
 
     repo_resolved = repo_root.resolve()
-    # Direct relative match
-    candidate = repo_resolved / cleaned
-    if candidate.exists():
+    # Direct relative match (strictly confined inside repo_resolved — blocks ../ escapes)
+    candidate = (repo_resolved / cleaned).resolve()
+    if repo_resolved in candidate.parents and candidate.exists():
         return candidate.relative_to(repo_resolved).as_posix()
 
     # Try stripping leading path segments (handles /workspace/app/... or C:/jenkins/workspace/svc/...)
-    parts = [p for p in cleaned.split("/") if p and p != "."]
+    parts = [p for p in cleaned.split("/") if p and p not in {".", ".."}]
     for idx in range(len(parts)):
         sub = "/".join(parts[idx:])
-        if (repo_resolved / sub).exists():
-            return sub
+        sub_cand = (repo_resolved / sub).resolve()
+        if repo_resolved in sub_cand.parents and sub_cand.exists():
+            return sub_cand.relative_to(repo_resolved).as_posix()
 
     # Common Java/Maven source anchor fallback even if file does not yet exist on disk
+    safe_joined = "/".join(parts)
     for marker in ("src/main/java/", "src/test/java/", "src/main/resources/", "pom.xml", "build.gradle"):
-        pos = cleaned.find(marker)
+        pos = safe_joined.find(marker)
         if pos != -1:
-            return cleaned[pos:]
+            return safe_joined[pos:]
 
-    return cleaned
+    return safe_joined
 
 
 class IngestionReport(BaseModel):

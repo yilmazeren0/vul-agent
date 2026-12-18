@@ -218,3 +218,101 @@ rules:
           ...
           PathSanitizer.resolveUnderRoot(...)
           ...
+
+  - id: java-spel-injection-standard-context
+    languages: [java]
+    severity: ERROR
+    message: "SpEL Injection (CWE-917): dynamic expression evaluated without SimpleEvaluationContext."
+    metadata:
+      cwe: "CWE-917"
+      fortify_category: "Expression Language Injection"
+    patterns:
+      - pattern-either:
+          - pattern: $PARSER.parseExpression($EXPR).getValue(new StandardEvaluationContext(...))
+          - pattern: $PARSER.parseExpression($EXPR).getValue($ROOT)
+          - pattern: $PARSER.parseExpression($EXPR).getValue()
+      - pattern-not: $PARSER.parseExpression("...").getValue(...)
+      - pattern-not-inside: |
+          ...
+          SimpleEvaluationContext.forReadOnlyDataBinding()
+          ...
+
+  - id: java-jpql-entitymanager-sqli
+    languages: [java]
+    severity: ERROR
+    message: "JPQL / JPA Injection via EntityManager.createQuery with string concatenation."
+    metadata:
+      cwe: "CWE-89"
+      fortify_category: "SQL Injection"
+    patterns:
+      - pattern-either:
+          - pattern: $EM.createQuery($SQL + $VAR, ...)
+          - pattern: $EM.createQuery($SQL + $VAR + $TAIL, ...)
+          - pattern: $EM.createNativeQuery($SQL + $VAR, ...)
+          - pattern: $EM.createNativeQuery($SQL + $VAR + $TAIL, ...)
+
+  - id: java-spring-jdbcclient-sqli
+    languages: [java]
+    severity: ERROR
+    message: "SQL Injection via Spring Boot 3.2+/4.0 JdbcClient.sql() string concatenation."
+    metadata:
+      cwe: "CWE-89"
+      fortify_category: "SQL Injection"
+    patterns:
+      - pattern-either:
+          - pattern: $JC.sql($SQL + $VAR)
+          - pattern: $JC.sql($SQL + $VAR + $TAIL)
+
+  - id: java-spring-restclient-ssrf
+    languages: [java]
+    severity: ERROR
+    message: "Potential SSRF via Spring RestClient with unvalidated dynamic URI."
+    metadata:
+      cwe: "CWE-918"
+      fortify_category: "Server-Side Request Forgery"
+    patterns:
+      - pattern: $RC.get().uri($URL)
+      - pattern-not: $RC.get().uri("...")
+      - pattern-not: $RC.get().uri(UrlAllowlistValidator.validateApprovedInternalHost(...))
+      - pattern-not: $RC.get().uri(com.acme.banking.security.UrlAllowlistValidator.validateApprovedInternalHost(...))
+      - pattern-not-inside: |
+          ...
+          UrlAllowlistValidator.validateApprovedInternalHost(...)
+          ...
+
+  - id: java-jackson-unsafe-default-typing
+    languages: [java]
+    severity: ERROR
+    message: "Unsafe Jackson polymorphic deserialization via LaissezFaireSubTypeValidator or enableDefaultTyping."
+    metadata:
+      cwe: "CWE-502"
+      fortify_category: "Unsafe Deserialization"
+    pattern-either:
+      - pattern: $OM.enableDefaultTyping(...)
+      - pattern: $OM.activateDefaultTyping(LaissezFaireSubTypeValidator.instance, ...)
+
+  - id: java-spring-open-redirect
+    languages: [java]
+    severity: WARNING
+    message: "Potential Open Redirect (CWE-601): unvalidated user URL concatenated into Spring redirect view."
+    metadata:
+      cwe: "CWE-601"
+      fortify_category: "Open Redirect"
+    patterns:
+      - pattern: return "redirect:" + $URL;
+      - pattern-not-inside: |
+          ...
+          if (!$URL.startsWith("/") || $URL.startsWith("//")) { ... }
+          ...
+
+  - id: java-weak-hash-md5-sha1
+    languages: [java]
+    severity: WARNING
+    message: "Broken cryptographic hash (MD5/SHA-1) detected; upgrade to SHA-256."
+    metadata:
+      cwe: "CWE-328"
+      fortify_category: "Weak Cryptographic Hash"
+    pattern-either:
+      - pattern: MessageDigest.getInstance("MD5")
+      - pattern: MessageDigest.getInstance("SHA-1")
+      - pattern: MessageDigest.getInstance("SHA1")

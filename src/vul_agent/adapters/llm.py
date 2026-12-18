@@ -81,6 +81,8 @@ class OpenAICompatibleLLMAdapter(LLMAdapter):
         client: httpx.Client | None = None,
         poll_interval_seconds: float = 1.0,
         max_poll_attempts: int = 45,
+        max_http_retries: int = 3,
+        retry_backoff_seconds: float = 1.5,
     ):
         self.cfg = cfg
         self.network = network or NetworkConfig()
@@ -88,6 +90,8 @@ class OpenAICompatibleLLMAdapter(LLMAdapter):
         self._owned_client: httpx.Client | None = None
         self.poll_interval_seconds = poll_interval_seconds
         self.max_poll_attempts = max_poll_attempts
+        self.max_http_retries = max_http_retries
+        self.retry_backoff_seconds = retry_backoff_seconds
 
     def _get_client(self) -> httpx.Client:
         if self._client is not None:
@@ -107,6 +111,27 @@ class OpenAICompatibleLLMAdapter(LLMAdapter):
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
         return headers
+
+    def _post_with_retry(
+        self, client: httpx.Client, url: str, payload: dict[str, Any]
+    ) -> httpx.Response:
+        """Retries transient gateway errors (429/502/503/504 and network drops) with exponential backoff."""
+        retryable_statuses = {429, 502, 503, 504}
+        last_exc: Exception | None = None
+        for attempt in range(self.max_http_retries + 1):
+            try:
+                resp = client.post(url, json=payload, headers=self._headers())
+                if resp.status_code not in retryable_statuses or attempt == self.max_http_retries:
+                    return resp
+            except httpx.TransportError as exc:
+                last_exc = exc
+                if attempt == self.max_http_retries:
+                    raise
+            if self.retry_backoff_seconds > 0:
+                time.sleep(self.retry_backoff_seconds * (2**attempt))
+        if last_exc:
+            raise last_exc
+        raise RuntimeError("Unexpected retry loop exit")
 
     def _resolve_response_or_poll(
         self, client: httpx.Client, base_url: str, resp: httpx.Response
@@ -185,11 +210,7 @@ class OpenAICompatibleLLMAdapter(LLMAdapter):
                 payload["tools"] = tools
                 payload["tool_choice"] = "auto"
 
-            resp = client.post(
-                f"{base_url}/chat/completions",
-                json=payload,
-                headers=self._headers(),
-            )
+            resp = self._post_with_retry(client, f"{base_url}/chat/completions", payload)
             data = self._resolve_response_or_poll(client, base_url, resp)
             usage = data.get("usage", {}) or {}
             total_prompt += int(usage.get("prompt_tokens", 0) or 0)

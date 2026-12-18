@@ -3,7 +3,7 @@ db_path: .vul-agent/learning.sqlite
 output_dir: .vul-agent/deliveries
 
 network:
-  ca_bundle_path: null
+  ca_bundle_p ath: null
   timeout_seconds: 60.0
 
 adapters:

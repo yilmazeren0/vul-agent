@@ -77,6 +77,43 @@ DEFAULT_BOOT_BOM_VERSIONS: dict[str, dict[str, str]] = {
         "org.yaml:snakeyaml": "2.2",
         "org.apache.tomcat.embed:tomcat-embed-core": "10.1.31",
     },
+    "3.5.11": {
+        "org.springframework:spring-webmvc": "6.2.15",
+        "org.springframework:spring-web": "6.2.15",
+        "org.springframework:spring-expression": "6.2.15",
+        "org.springframework.security:spring-security-core": "6.5.7",
+        "com.fasterxml.jackson.core:jackson-databind": "2.19.2",
+        "org.apache.tomcat.embed:tomcat-embed-core": "10.1.48",
+    },
+    "3.5.16": {
+        "org.springframework:spring-webmvc": "6.2.20",
+        "org.springframework:spring-web": "6.2.20",
+        "org.springframework:spring-expression": "6.2.20",
+        "org.springframework.security:spring-security-core": "6.5.12",
+        "com.fasterxml.jackson.core:jackson-databind": "2.19.4",
+        "org.apache.tomcat.embed:tomcat-embed-core": "10.1.53",
+    },
+    "4.0.0": {
+        "org.springframework:spring-webmvc": "7.0.0",
+        "org.springframework:spring-web": "7.0.0",
+        "org.springframework:spring-expression": "7.0.0",
+        "tools.jackson.core:jackson-databind": "3.0.0",
+        "org.apache.tomcat.embed:tomcat-embed-core": "11.0.14",
+    },
+    "4.0.11": {
+        "org.springframework:spring-webmvc": "7.0.11",
+        "org.springframework:spring-web": "7.0.11",
+        "org.springframework:spring-expression": "7.0.11",
+        "tools.jackson.core:jackson-databind": "3.0.11",
+        "org.apache.tomcat.embed:tomcat-embed-core": "11.0.22",
+    },
+    "4.1.4": {
+        "org.springframework:spring-webmvc": "7.1.4",
+        "org.springframework:spring-web": "7.1.4",
+        "org.springframework:spring-expression": "7.1.4",
+        "tools.jackson.core:jackson-databind": "3.1.2",
+        "org.apache.tomcat.embed:tomcat-embed-core": "11.0.26",
+    },
 }
 
 

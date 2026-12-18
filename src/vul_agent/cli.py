@@ -128,6 +128,17 @@ def learn_override(
     )
 
 
+@app.command("learn-guidance")
+def learn_guidance(
+    cwe_id: str = typer.Option(..., "--cwe"),
+    rule: str = typer.Option(..., "--rule"),
+    db_path: Path = typer.Option(Path(".vul-agent/learning.sqlite"), "--db"),
+) -> None:
+    """Record a learned review/FP guidance rule into SQLite memory."""
+    LearningDB(db_path).record_learned_guidance(cwe_id, rule)
+    console.print(f"Recorded learned guidance for {cwe_id.upper()}: {rule}")
+
+
 @app.command("mock-server")
 def mock_server(
     fixtures_dir: Path = typer.Argument(..., help="Directory containing jira.json, nexus.json, fortify_ssc.json"),
@@ -178,3 +189,28 @@ def eval_cmd(
     )
     report = harness.run_default_ablation_matrix(ground_truth_path=ground_truth, report_path=report_path)
     console.print(f"Eval report written to {report_path} ({len(report.profiles)} ablation profiles).")
+
+
+@app.command("eval-owasp")
+def eval_owasp_cmd(
+    benchmark_root: Path = typer.Option(Path("benchmarks/oss_repos/owasp-benchmark"), "--benchmark-root"),
+    config_path: Path = typer.Option(Path("configs/local_live_llm.yaml"), "--config", "-c"),
+    report_path: Path = typer.Option(Path("benchmarks/reports/owasp_benchmark_report.md"), "--report"),
+    per_category: int = typer.Option(2, "--per-category", help="TP and FP count per CWE category"),
+) -> None:
+    """Evaluate fp_adversary + AST Slicer on real OWASP BenchmarkJava TP/FP ground truth (Youden Index)."""
+    from vul_agent.benchmarks.owasp_benchmark import (
+        OwaspBenchmarkEvaluator,
+        load_owasp_expected_results,
+    )
+
+    cfg = load_config(config_path)
+    cases = load_owasp_expected_results(
+        benchmark_root, per_category_tp=per_category, per_category_fp=per_category
+    )
+    evaluator = OwaspBenchmarkEvaluator(config=cfg, llm_factory=lambda: _build_llm(cfg))
+    sc = evaluator.evaluate(benchmark_root=benchmark_root, cases=cases, report_path=report_path)
+    console.print(
+        f"OWASP BenchmarkJava ({sc.total} cases): TPR={sc.tpr*100:.1f}%, FPR={sc.fpr*100:.1f}%, "
+        f"Youden Index={sc.youden_index:.1f}%, Accuracy={sc.accuracy*100:.1f}% -> {report_path}"
+    )

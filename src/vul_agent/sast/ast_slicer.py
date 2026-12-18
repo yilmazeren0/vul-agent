@@ -187,6 +187,7 @@ class JavaASTSlicer:
         min_tokens: int = 4000,
         max_tokens: int = 6000,
         full_file_mode: bool = False,
+        enable_one_hop_helpers: bool = True,
     ) -> ASTContextSlice:
         sink_rel = work_order.sink_file or ""
         sink_path = repo_path / sink_rel
@@ -296,6 +297,23 @@ class JavaASTSlicer:
                     if entry not in propagators:
                         propagators.append(entry)
 
+        # 1-hop cross-file helper method pre-slicing (surfaces cross-file sanitizers/allowlists immediately!)
+        if enable_one_hop_helpers:
+            field_type_map = {
+                fld.name: re.split(r"[<\[\s]", fld.type_name)[0]
+                for fld in sink_fields
+                if fld.name and fld.type_name
+            }
+            helper_snippets = self._collect_one_hop_helpers(
+                repo_path=repo_path,
+                code_blobs=[sink_code, *source_codes],
+                field_type_map=field_type_map,
+                exclude_rel=sink_rel,
+            )
+            for hs in helper_snippets:
+                if hs not in propagators:
+                    propagators.append(hs)
+
         # Extract referenced DTO definitions (with validation annotations)
         dto_defs = self._collect_dto_definitions(repo_path, referenced_types)
 
@@ -331,6 +349,62 @@ class JavaASTSlicer:
             full_file_mode=False,
         )
         return self._enforce_token_budget(ctx, max_tokens=max_tokens)
+
+    def _collect_one_hop_helpers(
+        self,
+        repo_path: Path,
+        code_blobs: list[str],
+        field_type_map: dict[str, str],
+        exclude_rel: str,
+        max_helpers: int = 3,
+    ) -> list[str]:
+        """Resolves 1-hop project helper calls (e.g., deskValidator.requireValidDesk(...)) into compact excerpts."""
+        call_re = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)\.([a-z][A-Za-z0-9_]*)\s*\(")
+        skip_receivers = {
+            "jdbcTemplate", "jdbcClient", "restTemplate", "restClient", "entityManager",
+            "log", "logger", "Files", "Paths", "Path", "String", "Integer", "Long",
+            "Collections", "List", "Map", "Set", "Optional", "Objects", "System", "response", "request",
+        }
+        # Index repo Java files by lowercase stem once
+        java_by_stem: dict[str, Path] = {}
+        for jf in repo_path.rglob("*.java"):
+            try:
+                rel_parts = jf.relative_to(repo_path).parts
+            except ValueError:
+                continue
+            if "target" in rel_parts or ".worktrees" in rel_parts or "test" in rel_parts:
+                continue
+            java_by_stem[jf.stem.lower()] = jf
+
+        found: list[str] = []
+        seen: set[tuple[str, str]] = set()
+        for blob in code_blobs:
+            for m in call_re.finditer(blob):
+                recv, method_name = m.group(1), m.group(2)
+                if recv in skip_receivers:
+                    continue
+                target_type = field_type_map.get(recv, recv)
+                target_file = java_by_stem.get(target_type.lower())
+                if target_file is None:
+                    continue
+                rel = target_file.relative_to(repo_path).as_posix()
+                if rel == exclude_rel or (rel, method_name) in seen:
+                    continue
+                _, methods, fields, _ = parse_java_file(target_file)
+                for hm in methods:
+                    if hm.name == method_name:
+                        seen.add((rel, method_name))
+                        used_f = [
+                            f.code for f in fields if re.search(rf"\b{re.escape(f.name)}\b", hm.code)
+                        ]
+                        field_prefix = ("\n".join(used_f) + "\n") if used_f else ""
+                        found.append(
+                            f"// 1-hop helper {rel}:{hm.start_line}-{hm.end_line}\n{field_prefix}{hm.code}"
+                        )
+                        break
+                if len(found) >= max_helpers:
+                    return found
+        return found
 
     def _collect_dto_definitions(self, repo_path: Path, type_names: set[str]) -> list[str]:
         skip_builtins = {
